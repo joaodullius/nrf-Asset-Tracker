@@ -1,7 +1,15 @@
-# Main Module
+# Main module
 
-The Main module serves as the central control unit of the Asset Tracker Template application. It implements a hierarchical state machine that coordinates the activities of all other modules through [zbus](https://docs.nordicsemi.com/bundle/ncs-latest/page/zephyr/services/zbus/index.html) messages.
+The Main module serves as the central control unit of the Asset Tracker Template. It implements a hierarchical state machine that coordinates the activities of all other modules through [zbus](https://docs.nordicsemi.com/bundle/ncs-latest/page/zephyr/services/zbus/index.html) messages.
 This module handles the application's business logic, including cloud connectivity, data sampling, firmware updates, configuration updates, and user interactions.
+
+## Architecture
+
+### State diagram
+
+The Main module implements a state machine with the following states and transitions:
+
+![Main module state diagram](../images/main_module_state_diagram.svg "Main module state diagram")
 
 ## Messages
 
@@ -10,96 +18,43 @@ It subscribes to messages on the following zbus channels:
 
 The Main module uses the following zbus channels, both for subscribing to incoming data and publishing outbound requests or status updates:
 
-* **BUTTON_CHAN**
-  - Processes user button presses for manually triggering data samples.
+| Zbus Channels          | Description                                                                                |
+|------------------------|--------------------------------------------------------------------------------------------|
+| **button_chan**        | Process user button presses to trigger data samples or sending.                            |
+| **cloud_chan**         | Receive connectivity status and cloud responses. Trigger device shadow polling.            |
+| **storage_chan**       | Control the storage module and receive status responses.                                   |
+| **environmental_chan** | Request sensor data from the environmental module.                                         |
+| **fota_chan**          | Poll for FOTA updates, manage the FOTA process, and apply updates.                         |
+| **led_chan**           | Update LED patterns to indicate system state.                                              |
+| **location_chan**      | Request new location data when samples are due.                                            |
+| **network_chan**       | Control LTE network connection and track cellular connectivity events.                     |
+| **power_chan**         | Request battery status and initiate low-power mode.                                        |
+| **timer_chan**         | Handle timer events for sampling.                                                          |
 
-* **CLOUD_CHAN**
-  - Receive connectivity status (connected, disconnected) and cloud response data.
-  - Trigger device shadow polling to retrieve configuration updates.
+## LED status indicators
 
-* **ENVIRONMENTAL_CHAN**
-  - Request sensor data from the environmental module.
+The Main module uses LED colors to indicate different device states:
 
-* **FOTA_CHAN**
-  - Poll for FOTA updates and manage the FOTA process.
-  - Apply FOTA updates to install the new firmware image.
+- **Red** (Blinking, 10 repetitions): Device is idle and disconnected from cloud.
+- **Blue** (Blinking, 10 repetitions): Device is actively sampling data.
+- **Green** (Blinking, 10 repetitions): Device is sending data to cloud.
+- **Purple** (Blinking): FOTA download in progress.
 
-* **LED_CHAN**
-  - Update LED pattern to indicate system state.
-
-* **LOCATION_CHAN**
-  - Requests new location data when a sample is due.
-
-* **NETWORK_CHAN**
-  - Control LTE network connection.
-  - Track cellular connectivity events.
-  - Request network quality samples.
-
-* **POWER_CHAN**
-  - Request battery status.
-  - Initiate low-power mode.
-
-* **TIMER_CHAN**
-  - Handle timer events for sampling.
-
-
-## Configurations
+## Configuration
 
 The Main module can be configured using the following Kconfig options:
 
-* **CONFIG_APP_LOG_LEVEL**
+* **CONFIG_APP_LOG_LEVEL:**
   Controls logging level for the main module.
 
-* **CONFIG_APP_MODULE_TRIGGER_TIMEOUT_SECONDS**
-  Default data sampling interval.
+* **CONFIG_APP_SAMPLING_INTERVAL_SECONDS:**
+  Default sensor data sampling interval in buffer mode. Triggers sensor sampling and location search.
 
-* **CONFIG_APP_REQUEST_NETWORK_QUALITY**
-  When enabled, requests network quality metrics during regular sampling.
+* **CONFIG_APP_CLOUD_UPDATE_INTERVAL_SECONDS:**
+  Interval for cloud synchronization activities, including polling and data sending. Triggers cloud shadow and FOTA status polling.
 
-* **CONFIG_APP_MSG_PROCESSING_TIMEOUT_SECONDS**
+* **CONFIG_APP_MSG_PROCESSING_TIMEOUT_SECONDS:**
   Maximum time allowed for processing a single message.
 
-* **CONFIG_APP_WATCHDOG_TIMEOUT_SECONDS**
+* **CONFIG_APP_WATCHDOG_TIMEOUT_SECONDS:**
   Defines the watchdog timeout for the main module.
-
-
-## State Diagram
-
-The Main module implements a hierarchical state machine with the following states:
-
-```mermaid
-stateDiagram-v2
-    [*] --> STATE_RUNNING
-
-    state STATE_RUNNING {
-        [*] --> STATE_IDLE
-
-        STATE_IDLE --> STATE_TRIGGERING : CLOUD_CONNECTED_READY_TO_SEND
-        STATE_TRIGGERING --> STATE_IDLE : CLOUD_DISCONNECTED/CLOUD_CONNECTED_PAUSED
-
-        state STATE_TRIGGERING {
-            [*] --> STATE_SAMPLE_DATA
-            STATE_WAIT_FOR_TRIGGER --> STATE_SAMPLE_DATA : timer_trigger/button_press
-
-            STATE_SAMPLE_DATA --> STATE_WAIT_FOR_TRIGGER : LOCATION_SEARCH_DONE
-        }
-    }
-
-    STATE_RUNNING --> STATE_FOTA : FOTA_DOWNLOADING_UPDATE
-
-    state STATE_FOTA {
-        [*] --> STATE_FOTA_DOWNLOADING
-
-        STATE_FOTA_DOWNLOADING --> STATE_FOTA_WAITING_FOR_NETWORK_DISCONNECT : FOTA_SUCCESS_REBOOT_NEEDED
-        STATE_FOTA_DOWNLOADING --> STATE_FOTA_WAITING_FOR_NETWORK_DISCONNECT_TO_APPLY_IMAGE : FOTA_IMAGE_APPLY_NEEDED
-
-        STATE_FOTA_WAITING_FOR_NETWORK_DISCONNECT --> STATE_FOTA_REBOOTING : NETWORK_DISCONNECTED
-
-        STATE_FOTA_WAITING_FOR_NETWORK_DISCONNECT_TO_APPLY_IMAGE --> STATE_FOTA_APPLYING_IMAGE : NETWORK_DISCONNECTED
-        STATE_FOTA_APPLYING_IMAGE --> STATE_FOTA_REBOOTING : FOTA_SUCCESS_REBOOT_NEEDED
-
-        STATE_FOTA_REBOOTING --> [*] : sys_reboot()
-    }
-
-    STATE_FOTA --> STATE_RUNNING : FOTA_DOWNLOAD_CANCELED/TIMED_OUT/FAILED
-```

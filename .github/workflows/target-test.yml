@@ -9,17 +9,19 @@ on:
       artifact_fw_version:
         type: string
         required: true
-      pytest_marker:
-        type: string
-        required: false
-      pytest_path:
-        type: string
-        required: false
-        default: tests
-      is_scheduled:
+      run_nightly_tests:
         type: boolean
         required: false
         default: false
+      pytest_path:
+        type: string
+        required: false
+        default: tests/test_functional
+      devices:
+        description: Space separated list of devices. e.g. thingy91x nrf9151dk
+        type: string
+        required: true
+        default: thingy91x
 
   workflow_dispatch:
     inputs:
@@ -31,61 +33,51 @@ on:
         description: The run ID of the workflow to fetch artifacts from
         type: string
         required: true
-      pytest_marker:
-        description: The pytest marker to run
-        type: string
+      run_nightly_tests:
+        description: Include slow tests for the selected boards
+        type: boolean
         required: false
+        default: false
       pytest_path:
         description: Select test execution path
         type: string
         required: false
         default: tests
       devices:
-        description: JSON array of devices. e.g. [\"thingy91x\",\"nrf9151dk\"]
+        description: Space separated list of devices. e.g. thingy91x nrf9151dk
         type: string
-        required: false
-        default: '[\"thingy91x\"]'
+        required: true
+        default: thingy91x
 
 jobs:
-  set-matrix:
+  format_devices:
     runs-on: ubuntu-latest
-    steps:
-      - id: set-matrix
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            matrix="${{ github.event.inputs.devices }}"
-          else
-            if [[ "${{ inputs.is_scheduled }}" == "true" ]]; then
-              matrix='["thingy91x","nrf9151dk","ppk_thingy91x"]'
-            else
-              matrix='["thingy91x"]'
-            fi
-          fi
-
-          echo "Matrix as string: $matrix"
-          echo "device_matrix=$matrix" >> $GITHUB_OUTPUT
-
     outputs:
-      device_matrix: ${{ steps.set-matrix.outputs.device_matrix }}
+      devices: ${{ steps.format_devices.outputs.devices }}
+    steps:
+      - name: Format devices
+        id: format_devices
+        run: |
+          DEVICES=$(echo '${{ inputs.devices }}' | jq -Rc 'split(" ")')
+          echo "devices=$DEVICES" >> $GITHUB_OUTPUT
+          echo "devices=$DEVICES"
 
   target_test:
+    needs: format_devices
     # This will create multiple jobs, one for each target defined in the matrix
-    needs: set-matrix
     strategy:
       fail-fast: false # Don't fail all jobs if one fails
       matrix:
-        device: ${{ fromJson(needs.set-matrix.outputs.device_matrix) }}
+        device: ${{ fromJson(needs.format_devices.outputs.devices) }}
 
     # Self-hosted runner is labeled according to the device it is linked with
     runs-on: cia-trd-${{ matrix.device }}
     environment: ${{ matrix.device }}
     name: Target Test - ${{ matrix.device }}
-
     permissions:
       actions: read
       contents: write
       packages: read
-
     container:
       image: ghcr.io/nrfconnect/asset-tracker-template:test-docker-v1.0.1
       options: --privileged
@@ -108,8 +100,7 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: firmware-*
-          merge-multiple: true
+          name: firmware-artifacts-att
           path: asset-tracker-template/tests/on_target/artifacts
           run-id: ${{ inputs.artifact_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -123,9 +114,10 @@ jobs:
         working-directory: asset-tracker-template/tests/on_target
         run: |
           pip install -r requirements.txt --break-system-packages
+          nrfutil install trace
 
       - name: Upload symbol file to Memfault
-        if: ${{ matrix.device != 'ppk_thingy91x' }}
+        if: ${{ matrix.device == 'thingy91x' && inputs.run_nightly_tests }}
         working-directory: asset-tracker-template/tests/on_target/artifacts
         run: |
           memfault \
@@ -134,33 +126,40 @@ jobs:
               --project ${{ vars.MEMFAULT_PROJECT_SLUG }} \
               upload-mcu-symbols \
               --check-uploaded \
-              asset-tracker-template-${{ inputs.artifact_fw_version }}-${{ vars.DUT_DEVICE_TYPE }}-nrf91.elf
+              asset-tracker-template-${{ inputs.artifact_fw_version }}-debug-${{ vars.DUT_DEVICE_TYPE }}-nrf91.elf
+
+      - name: Program modem firmware
+        if: contains(fromJSON('["thingy91x", "nrf9151dk", "gnss_nrf9151dk", "prov_thingy91x"]'), matrix.device)
+        working-directory: asset-tracker-template/tests/on_target
+        run: |
+          nrfutil device program \
+            --serial-number ${{ env.RUNNER_SERIAL_NUMBER }} \
+            --firmware artifacts/mfw_nrf91x1_2.0.4.zip
 
       - name: Target Tests
         working-directory: asset-tracker-template/tests/on_target
         run: |
           mkdir -p results
-
-          if [[ '${{ inputs.pytest_marker }}' == 'no_markers_flag' || '${{ inputs.pytest_marker }}' == '' ]]; then
-            pytest_marker_arg=()
+          if [[ ${{ inputs.run_nightly_tests }} == true ]]; then
+            pytest_marker=()
           else
-            pytest_marker_arg=(-m "${{ inputs.pytest_marker }}")
+            pytest_marker=(-m "not slow")
           fi
-          echo pytest -v "${pytest_marker_arg[@]}"
-
           if [[ '${{ matrix.device }}' == 'ppk_thingy91x' ]]; then
-            # For PPK device, only run tests/test_ppk
-            pytest -v "${pytest_marker_arg[@]}" \
-              --junit-xml=results/test-results.xml \
-              --html=results/test-results.html --self-contained-html \
-              tests/test_ppk
+            PYTEST_PATH=tests/test_ppk
+          elif [[ '${{ matrix.device }}' == 'gnss_nrf9151dk' ]]; then
+            PYTEST_PATH=tests/test_gnss
+          elif [[ '${{ matrix.device }}' == 'prov_thingy91x' ]]; then
+            PYTEST_PATH=tests/test_provisioning
           else
-            pytest -v "${pytest_marker_arg[@]}" \
-              --junit-xml=results/test-results.xml \
-              --html=results/test-results.html --self-contained-html \
-              --ignore=tests/test_ppk \
-              ${{ inputs.pytest_path }}
+            PYTEST_PATH=${{ inputs.pytest_path }}
           fi
+
+          pytest -v "${pytest_marker[@]}" \
+            --junit-xml=results/test-results.xml \
+            --html=results/test-results.html --self-contained-html \
+            ${PYTEST_PATH}
+          
         shell: bash
         env:
           SEGGER: ${{ env.RUNNER_SERIAL_NUMBER }}
@@ -172,23 +171,15 @@ jobs:
           MEMFAULT_ORGANIZATION_TOKEN: ${{ secrets.MEMFAULT_ORGANIZATION_TOKEN }}
           MEMFAULT_ORGANIZATION_SLUG: ${{ vars.MEMFAULT_ORGANIZATION_SLUG }}
           MEMFAULT_PROJECT_SLUG: ${{ vars.MEMFAULT_PROJECT_SLUG }}
-          APP_BUNDLEID: ${{ env.APP_BUNDLEID }}
+          APP_BUNDLEID: ${{ vars.APP_BUNDLEID }}
 
       - name: Generate and Push Power Badge
-        if: ${{ matrix.device }} == ppk_thingy91x
+        if: ${{ always() && matrix.device == 'ppk_thingy91x' }}
         continue-on-error: true
         working-directory: asset-tracker-template
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./tests/on_target/scripts/update_power_badge.sh
-
-      - name: Generate and Push RAM and FLASH Badges
-        if: ${{ matrix.device == 'thingy91x' && inputs.is_scheduled }}
-        continue-on-error: true
-        working-directory: asset-tracker-template
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./tests/on_target/scripts/update_memory_badges.sh tests/on_target/artifacts/build_output_thingy91x.log
 
       - name: Results
         if: always()

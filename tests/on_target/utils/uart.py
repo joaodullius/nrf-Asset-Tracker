@@ -10,12 +10,13 @@ import queue
 import os
 import sys
 import re
+import subprocess
 sys.path.append(os.getcwd())
 from utils.logger import get_logger
 from typing import Union
 
 DEFAULT_UART_TIMEOUT = 60 * 15
-DEFAULT_WAIT_FOR_STR_TIMEOUT = 60 * 5
+DEFAULT_WAIT_FOR_STR_TIMEOUT = 60 * 10
 
 logger = get_logger()
 
@@ -32,6 +33,7 @@ class Uart:
         name: str = "",
         serial_timeout: int = 1,
     ) -> None:
+        check_uart_usage(uart)
         self.baudrate = baudrate
         self.uart = uart
         self.name = name
@@ -73,6 +75,7 @@ class Uart:
     def xfactoryreset(self) -> None:
         try:
             self.at_cmd_write("at AT")
+            self.write("att_network disconnect\r\n")
             self.at_cmd_write("at AT+CFUN=4")
             self.at_cmd_write("at AT%XFACTORYRESET=0")
         except UartLogTimeout:
@@ -123,9 +126,9 @@ class Uart:
                 logger.error(f"{self.name}: Caught SerialException, restarting")
                 s.close()
                 while True:
+                    time.sleep(2)
                     if self._evt.is_set():
                         return
-                    time.sleep(5)
                     try:
                         s = serial.Serial(
                             self.uart,
@@ -146,7 +149,7 @@ class Uart:
                 continue
             # Full line received
             line = line.strip()
-            logger.debug(f"{self.name} {repr(line)}")
+            logger.debug(f"{self.name}: {line}")
             self.log = self.log + "\n" + line
             self.whole_log = self.whole_log + "\n" + line
             line = ""
@@ -215,12 +218,48 @@ class Uart:
                 raise RuntimeError(f"Uart thread stopped, log:\n{self.log}")
             time.sleep(1)
 
+    def wait_for_str_re(self, pattern: str, error_msg: str = "", timeout: int = DEFAULT_WAIT_FOR_STR_TIMEOUT, start_pos: int = 0):
+        start_t = time.time()
+        regex = re.compile(pattern)
+
+        while True:
+            match = regex.search(self.log[start_pos:])
+            if match:
+                # Return the first group if groups exist, else the whole match
+                return match.groups() if match.groups() else match.group(0)
+            if start_t + timeout < time.time():
+                raise AssertionError(f"Pattern '{pattern}' not found in UART log. {error_msg}\n")
+            if self._evt.is_set():
+                raise RuntimeError(f"Uart thread stopped, log:\n{self.log}")
+            time.sleep(1)
+
     def extract_value(self, pattern: str, start_pos: int = 0):
         pattern = re.compile(pattern)
         match = pattern.search(self.log[start_pos:])
         if match:
             return match.groups()
         return None
+
+    def wait_for_str_with_retries(
+            self, msgs: Union[str, list],
+            max_retries: int = 2,
+            timeout: int = DEFAULT_WAIT_FOR_STR_TIMEOUT,
+            error_msg: str = "",
+            reset_func=None) -> None:
+        retries = 0
+        while retries <= max_retries:
+            try:
+                return self.wait_for_str(msgs, error_msg=error_msg, timeout=timeout)
+            except AssertionError as e:
+                retries += 1
+                if retries <= max_retries:
+                    logger.error(f"Waiting for string failed, e: {e}")
+                    logger.info(f"Retrying... (attempt {retries}/{max_retries})")
+                    if reset_func:
+                        reset_func()
+                else:
+                    logger.error(f"Failed waiting for {msgs} after {max_retries} retries")
+                    raise
 
 class UartBinary(Uart):
     def __init__(
@@ -294,3 +333,20 @@ def wait_until_uart_available(name, timeout_seconds=60):
         timeout_seconds -= 1
     logger.error(f"UART '{name}' not found within {timeout_seconds} seconds")
     return None
+
+def check_uart_usage(uart):
+    if not os.path.exists(uart):
+        raise RuntimeError(f"Uart {uart} does not exist!")
+    try:
+        result = subprocess.run(["lsof", uart], capture_output=True)
+        if result.stdout:
+            # Parse the output for details (optional)
+            for line in result.stdout.splitlines()[1:]:  # Skip header
+                fields = re.split(r'\s+', line.decode("utf-8").strip())
+                if len(fields) >= 4:
+                    command, pid, user = fields[0], fields[1], fields[2]
+                    raise RuntimeError(f"Uart {uart} in use!\nCommand: {command}, PID: {pid}, User: {user}")
+    except subprocess.CalledProcessError as e:
+        logger.error(f"Error running lsof: {e}")
+    except FileNotFoundError:
+        logger.error("'lsof' command not found.")

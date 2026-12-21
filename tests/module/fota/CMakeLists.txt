@@ -24,9 +24,12 @@ zephyr_include_directories(${ASSET_TRACKER_TEMPLATE_DIR}/app/src/modules/fota)
 
 zephyr_include_directories(${ZEPHYR_BASE}/include/zephyr/)
 zephyr_include_directories(${ZEPHYR_BASE}/subsys/testsuite/include)
+zephyr_include_directories(${ZEPHYR_BASE}/../nrfxlib/nrf_modem/include)
 
 zephyr_include_directories(${NRF_DIR}/include/net)
 zephyr_include_directories(${NRF_DIR}/subsys/net/lib/nrf_cloud/include)
+zephyr_include_directories(${NRF_DIR}/subsys/net/lib/nrf_cloud/common/include)
+zephyr_include_directories(${NRF_DIR}/subsys/net/lib/nrf_cloud/mqtt/include)
 zephyr_include_directories(${NRF_DIR}/../modules/lib/cjson)
 zephyr_include_directories(${NRF_DIR}/../modules/lib/cjson)
 
@@ -49,4 +52,6 @@ target_compile_definitions(app PRIVATE
 	-DCONFIG_COAP_CLIENT_MESSAGE_SIZE=1024
 	-DCONFIG_COAP_CLIENT_MAX_REQUESTS=5
 	-DCONFIG_COAP_CLIENT_BLOCK_SIZE=64
+	-DCONFIG_COAP_CLIENT_MAX_EXTRA_OPTIONS=2
+	-DCONFIG_COAP_CLIENT_MAX_PATH_LENGTH=128
 )

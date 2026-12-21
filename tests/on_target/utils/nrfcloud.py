@@ -8,14 +8,19 @@ import io
 import re
 import json
 import time
+import random
 import requests
 from enum import Enum
-from typing import Union
+from typing import Union, Callable
 from datetime import datetime, timedelta, timezone
 from utils.logger import get_logger
-from requests.exceptions import HTTPError
+from requests.exceptions import HTTPError, ConnectionError, Timeout
 
 logger = get_logger()
+
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_DELAY_SECONDS = 2
+RETRYABLE_STATUS_CODES = {500, 502, 503, 504}
 
 class FWType(Enum):
     app = 'application'
@@ -40,30 +45,104 @@ class NRFCloud():
         self.session.headers.update(self.default_headers)
         self.timeout = timeout
 
-    def _get(self, path: str, **kwargs) -> dict:
-        r = self.session.get(url=self.url + path, **kwargs, timeout=self.timeout)
+    def _request_with_retry(self, method: Callable, path: str, return_json: bool = False, **kwargs):
+        """
+        Execute an HTTP request with retry logic.
+
+        Retries on 5xx server errors and connection/timeout issues with exponential backoff.
+        """
+        last_exception = None
+        for attempt in range(DEFAULT_MAX_RETRIES):
+            try:
+                r = method(url=self.url + path, **kwargs, timeout=self.timeout)
+                if r.status_code in RETRYABLE_STATUS_CODES:
+                    logger.warning(f"Retryable status {r.status_code} on attempt {attempt + 1}/{DEFAULT_MAX_RETRIES} for {path}")
+                    if attempt < DEFAULT_MAX_RETRIES - 1:
+                        delay = DEFAULT_RETRY_DELAY_SECONDS * (2 ** attempt) + random.uniform(0, 1)
+                        time.sleep(delay)
+                        continue
+                r.raise_for_status()
+                return r.json() if return_json else r
+            except (ConnectionError, Timeout) as e:
+                last_exception = e
+                logger.warning(f"Connection error on attempt {attempt + 1}/{DEFAULT_MAX_RETRIES} for {path}: {e}")
+                if attempt < DEFAULT_MAX_RETRIES - 1:
+                    delay = DEFAULT_RETRY_DELAY_SECONDS * (2 ** attempt) + random.uniform(0, 1)
+                    time.sleep(delay)
+                    continue
+                raise
+        # If we exit the loop due to retryable status codes, raise the last response's status
         r.raise_for_status()
-        return r.json()
+
+    def _get(self, path: str, **kwargs) -> dict:
+        return self._request_with_retry(self.session.get, path, return_json=True, **kwargs)
 
     def _post(self, path: str, **kwargs):
-        r = self.session.post(self.url + path, **kwargs, timeout=self.timeout)
-        r.raise_for_status()
-        return r
+        return self._request_with_retry(self.session.post, path, **kwargs)
 
     def _put(self, path: str, **kwargs):
-        r = self.session.put(self.url + path, **kwargs, timeout=self.timeout)
-        r.raise_for_status()
-        return r
+        return self._request_with_retry(self.session.put, path, **kwargs)
 
     def _delete(self, path: str, **kwargs):
-        r = self.session.delete(self.url + path, **kwargs, timeout=self.timeout)
-        r.raise_for_status()
-        return r
+        return self._request_with_retry(self.session.delete, path, **kwargs)
 
     def _patch(self, path: str, **kwargs):
-        r = self.session.patch(self.url + path, **kwargs, timeout=self.timeout)
-        r.raise_for_status()
-        return r
+        return self._request_with_retry(self.session.patch, path, **kwargs)
+
+    def claim_device(self, attestation_token: str) -> None:
+        """
+        Add (claim) a provisioned device to nrfcloud.com
+
+        :param attestation_token: Attestation token for device
+        :return: None
+        """
+        data = json.dumps({
+            "claimToken": attestation_token,
+            "tags": ["nrf-cloud-onboarding"]
+        })
+
+        # Use the provisioning API endpoint for unclaiming
+        original_url = self.url
+        self.url = "https://api.provisioning.nrfcloud.com/v1"
+        try:
+            self._post(path=f"/claimed-devices", data=data)
+        finally:
+            self.url = original_url
+
+    def unclaim_device(self, device_id: str) -> int:
+        """
+        Unclaim (delete) a claimed device from nrfcloud.com
+
+        :param device_id: Device ID
+        :return: HTTP status code from the delete call
+        """
+        # Use the provisioning API endpoint for unclaiming
+        original_url = self.url
+        self.url = "https://api.provisioning.nrfcloud.com/v1"
+        try:
+            response = self._delete(path=f"/claimed-devices/{device_id}")
+            return response.status_code
+        finally:
+            self.url = original_url
+
+    def add_provisioning_command(self, device_id: str, command: str) -> None:
+        """
+        Add a provisioning command to a claimed device.
+
+        :param device_id: Device ID
+        :param command: Command as a JSON string
+        :return: None
+        """
+
+        data = command  # command is already a JSON string containing all needed data
+
+        # Use the provisioning API endpoint for unclaiming
+        original_url = self.url
+        self.url = "https://api.provisioning.nrfcloud.com/v1"
+        try:
+            self._post(path=f"/claimed-devices/{device_id}/provisioning", data=data)
+        finally:
+            self.url = original_url
 
     def get_devices(self, path: str="", params=None) -> dict:
         return self._get(path=f"/devices{path}", params=params)
@@ -120,7 +199,27 @@ class NRFCloud():
         diff = timedelta(hours=hours, minutes=minutes, seconds=seconds)
         return datetime.now(timezone.utc) - message[0].replace(tzinfo=timezone.utc) < diff
 
-    def patch_update_interval(self, device_id: str, interval: int) -> None:
+    def patch_config(self, device_id: str, update_interval: int, sample_interval: int, storage_threshold: int) -> None:
+        """
+        Update the device's configuration (update_interval, sample_interval, buffer_mode)
+
+        :param device_id: Device ID to update
+        :param update_interval: New update interval in seconds
+        :param sample_interval: New sample interval in seconds
+        :param storage_threshold: New storage threshold in samples
+        """
+        data = json.dumps({
+            "desired": {
+                "config": {
+                    "update_interval": update_interval,
+                    "sample_interval": sample_interval,
+                    "storage_threshold": storage_threshold
+                }
+            }
+        })
+        return self._patch(f"/devices/{device_id}/state", data=data)
+
+    def patch_add_provisioning_command_to_shadow(self, device_id: str, command: int) -> None:
         """
         Update the device's update interval configuration
 
@@ -129,9 +228,24 @@ class NRFCloud():
         """
         data = json.dumps({
             "desired": {
-                "config": {
-                    "update_interval": interval
-                }
+                "command": [command, random.randint(1, 100)]
+            }
+        })
+        return self._patch(f"/devices/{device_id}/state", data=data)
+
+    def patch_delete_command_entry_from_shadow(self, device_id: str) -> None:
+        """
+        Delete a specific desired state key for a device
+
+        :param device_id: Device ID to update
+        :param key: Desired state key to delete
+        """
+        data = json.dumps({
+            "desired": {
+                "command": None,
+            },
+            "reported": {
+                "command": None,
             }
         })
         return self._patch(f"/devices/{device_id}/state", data=data)
@@ -274,7 +388,6 @@ class NRFCloudFOTA(NRFCloud):
         data = json.dumps({"deviceIds": [device_id], "bundleId": bundle_id})
         return self._post("/fota-jobs", data=data).json()["jobId"]
 
-    #Similiar to get_fota_job in utils/fota_softbank/lib/nrfcloud.py
     def get_fota_status(self, job_id: str) -> str:
         """Get status of a FOTA job
 
@@ -283,6 +396,9 @@ class NRFCloudFOTA(NRFCloud):
         """
         return self._get(f"/fota-jobs/{job_id}")["status"]
 
+    def get_fota_completed_executions(self, job_id: str) -> int:
+        """Returns the number of completed executions for a FOTA job"""
+        return self._get(f"/fota-jobs/{job_id}")["executionStats"]["completedExecutions"]
 
     def post_fota_job(self, uuid: str, fw_id: str) -> Union[str, None]:
         """
@@ -332,7 +448,6 @@ class NRFCloudFOTA(NRFCloud):
         for job in items:
             if 'COMPLETE' in job['status']:
                 continue
-            logger.debug(job)
             if job['status'] in ["IN_PROGRESS", "QUEUED"]  and uuid in job['target']['deviceIds'][0]:
                 logger.debug(f"Job {job['jobId']} not completed for device {uuid}")
                 logger.info(f"Cancelling in progress job {job['jobId']}")

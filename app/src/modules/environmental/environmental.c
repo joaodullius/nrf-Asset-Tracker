@@ -9,17 +9,20 @@
 #include <zephyr/zbus/zbus.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/task_wdt/task_wdt.h>
-#include <date_time.h>
 #include <zephyr/smf.h>
+#include <date_time.h>
 
 #include "app_common.h"
+#ifdef CONFIG_APP_INSPECT_SHELL
+#include "app_inspect.h"
+#endif /* CONFIG_APP_INSPECT_SHELL */
 #include "environmental.h"
 
 /* Register log module */
-LOG_MODULE_REGISTER(environmental_module, CONFIG_APP_ENVIRONMENTAL_LOG_LEVEL);
+LOG_MODULE_REGISTER(environmental, CONFIG_APP_ENVIRONMENTAL_LOG_LEVEL);
 
 /* Define channels provided by this module */
-ZBUS_CHAN_DEFINE(ENVIRONMENTAL_CHAN,
+ZBUS_CHAN_DEFINE(environmental_chan,
 		 struct environmental_msg,
 		 NULL,
 		 NULL,
@@ -31,7 +34,7 @@ ZBUS_CHAN_DEFINE(ENVIRONMENTAL_CHAN,
 ZBUS_MSG_SUBSCRIBER_DEFINE(environmental);
 
 /* Observe channels */
-ZBUS_CHAN_ADD_OBS(ENVIRONMENTAL_CHAN, environmental, 0);
+ZBUS_CHAN_ADD_OBS(environmental_chan, environmental, 0);
 
 #define MAX_MSG_SIZE sizeof(struct environmental_msg)
 
@@ -39,22 +42,19 @@ BUILD_ASSERT(CONFIG_APP_ENVIRONMENTAL_WATCHDOG_TIMEOUT_SECONDS >
 	     CONFIG_APP_ENVIRONMENTAL_MSG_PROCESSING_TIMEOUT_SECONDS,
 	     "Watchdog timeout must be greater than maximum message processing time");
 
-static const struct device *const sensor_dev = DEVICE_DT_GET(DT_NODELABEL(bme680));
-
 /* State machine */
 
-/* Defininig the module states.
- *
- * STATE_RUNNING: The environmental module is waiting for sensor type values to be requested.
+/* Environmental module states.
  */
 enum environmental_module_state {
+	/* The module is running and waiting for sensor value requests */
 	STATE_RUNNING,
 };
 
-/* User defined state object.
- * Used to transfer data between state changes.
+/* State object.
+ * Used to transfer context data between state changes.
  */
-struct environmental_state {
+struct environmental_state_object {
 	/* This must be first */
 	struct smf_ctx ctx;
 
@@ -64,50 +64,98 @@ struct environmental_state {
 	/* Buffer for last zbus message */
 	uint8_t msg_buf[MAX_MSG_SIZE];
 
+	/* Pointer to the BME680 sensor device */
+	const struct device *const bme680;
+
+	/* Sensor values */
 	double temperature;
-
 	double pressure;
-
 	double humidity;
 };
 
-
 /* Forward declarations of state handlers */
-static void state_running_run(void *o);
+static enum smf_state_result state_running_run(void *obj);
 
+/* State machine definition */
 static const struct smf_state states[] = {
-	[STATE_RUNNING] =
-		SMF_CREATE_STATE(NULL, state_running_run, NULL, NULL, NULL),
+	[STATE_RUNNING] = SMF_CREATE_STATE(NULL, state_running_run, NULL, NULL, NULL),
 };
 
-static void sample(void)
+#if defined(CONFIG_APP_INSPECT_SHELL)
+static struct environmental_state_object *environmental_state_ctx;
+
+static const char *environmental_state_to_string(enum environmental_module_state state)
+{
+	switch (state) {
+	case STATE_RUNNING:
+		return "STATE_RUNNING";
+	default:
+		return "STATE_UNKNOWN";
+	}
+}
+
+APP_INSPECT_MODULE_REGISTER_STATE(env,
+				  environmental_state_ctx,
+				  states,
+				  enum environmental_module_state,
+				  environmental_state_to_string);
+#endif /* CONFIG_APP_INSPECT_SHELL */
+
+static void sample_sensors(const struct device *const bme680)
 {
 	int err;
 	struct sensor_value temp = { 0 };
 	struct sensor_value press = { 0 };
 	struct sensor_value humidity = { 0 };
 
-	err = sensor_sample_fetch(sensor_dev);
-	__ASSERT_NO_MSG(err == 0);
-	err = sensor_channel_get(sensor_dev, SENSOR_CHAN_AMBIENT_TEMP, &temp);
-	__ASSERT_NO_MSG(err == 0);
-	err = sensor_channel_get(sensor_dev, SENSOR_CHAN_PRESS, &press);
-	__ASSERT_NO_MSG(err == 0);
-	err = sensor_channel_get(sensor_dev, SENSOR_CHAN_HUMIDITY, &humidity);
-	__ASSERT_NO_MSG(err == 0);
+	err = sensor_sample_fetch(bme680);
+	if (err) {
+		LOG_ERR("sensor_sample_fetch, error: %d", err);
+		SEND_FATAL_ERROR();
+		return;
+	}
+
+	err = sensor_channel_get(bme680, SENSOR_CHAN_AMBIENT_TEMP, &temp);
+	if (err) {
+		LOG_ERR("sensor_channel_get, error: %d", err);
+		SEND_FATAL_ERROR();
+		return;
+	}
+
+	err = sensor_channel_get(bme680, SENSOR_CHAN_PRESS, &press);
+	if (err) {
+		LOG_ERR("sensor_channel_get, error: %d", err);
+		SEND_FATAL_ERROR();
+		return;
+	}
+
+	err = sensor_channel_get(bme680, SENSOR_CHAN_HUMIDITY, &humidity);
+	if (err) {
+		LOG_ERR("sensor_channel_get, error: %d", err);
+		SEND_FATAL_ERROR();
+		return;
+	}
 
 	struct environmental_msg msg = {
 		.type = ENVIRONMENTAL_SENSOR_SAMPLE_RESPONSE,
 		.temperature = sensor_value_to_double(&temp),
 		.pressure = sensor_value_to_double(&press),
 		.humidity = sensor_value_to_double(&humidity),
+		.timestamp = k_uptime_get(),
 	};
+
+	err = date_time_now(&msg.timestamp);
+	if (err != 0 && err != -ENODATA) {
+		LOG_ERR("date_time_now, error: %d", err);
+		SEND_FATAL_ERROR();
+		return;
+	}
 
 	/* Log the environmental values and limit to 2 decimals */
 	LOG_DBG("Temperature: %.2f C, Pressure: %.2f Pa, Humidity: %.2f %%",
 		msg.temperature, msg.pressure, msg.humidity);
 
-	err = zbus_chan_pub(&ENVIRONMENTAL_CHAN, &msg, K_NO_WAIT);
+	err = zbus_chan_pub(&environmental_chan, &msg, PUB_TIMEOUT);
 	if (err) {
 		LOG_ERR("zbus_chan_pub, error: %d", err);
 		SEND_FATAL_ERROR();
@@ -115,7 +163,7 @@ static void sample(void)
 	}
 }
 
-static void task_wdt_callback(int channel_id, void *user_data)
+static void env_wdt_callback(int channel_id, void *user_data)
 {
 	LOG_ERR("Watchdog expired, Channel: %d, Thread: %s",
 		channel_id, k_thread_name_get((k_tid_t)user_data));
@@ -125,23 +173,25 @@ static void task_wdt_callback(int channel_id, void *user_data)
 
 /* State handlers */
 
-static void state_running_run(void *o)
+static enum smf_state_result state_running_run(void *obj)
 {
-	const struct environmental_state *state_object = (const struct environmental_state *)o;
+	struct environmental_state_object const *state_object = obj;
 
-	if (&ENVIRONMENTAL_CHAN == state_object->chan) {
+	if (&environmental_chan == state_object->chan) {
 		struct environmental_msg msg = MSG_TO_ENVIRONMENTAL_MSG(state_object->msg_buf);
 
 		if (msg.type == ENVIRONMENTAL_SENSOR_SAMPLE_REQUEST) {
 			LOG_DBG("Environmental values sample request received, getting data");
-			sample();
+			sample_sensors(state_object->bme680);
+
+			return SMF_EVENT_HANDLED;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-/* End of state handling */
-
-static void environmental_task(void)
+static void env_module_thread(void)
 {
 	int err;
 	int task_wdt_id;
@@ -150,11 +200,22 @@ static void environmental_task(void)
 	const uint32_t execution_time_ms =
 		(CONFIG_APP_ENVIRONMENTAL_MSG_PROCESSING_TIMEOUT_SECONDS * MSEC_PER_SEC);
 	const k_timeout_t zbus_wait_ms = K_MSEC(wdt_timeout_ms - execution_time_ms);
-	struct environmental_state environmental_state = { 0 };
+	static struct environmental_state_object environmental_state = {
+		.bme680 = DEVICE_DT_GET(DT_NODELABEL(bme680)),
+	};
+
+#if defined(CONFIG_APP_INSPECT_SHELL)
+	environmental_state_ctx = &environmental_state;
+#endif /* CONFIG_APP_INSPECT_SHELL */
 
 	LOG_DBG("Environmental module task started");
 
-	task_wdt_id = task_wdt_add(wdt_timeout_ms, task_wdt_callback, (void *)k_current_get());
+	task_wdt_id = task_wdt_add(wdt_timeout_ms, env_wdt_callback, (void *)k_current_get());
+	if (task_wdt_id < 0) {
+		LOG_ERR("Failed to add task to watchdog: %d", task_wdt_id);
+		SEND_FATAL_ERROR();
+		return;
+	}
 
 	smf_set_initial(SMF_CTX(&environmental_state), &states[STATE_RUNNING]);
 
@@ -187,6 +248,6 @@ static void environmental_task(void)
 	}
 }
 
-K_THREAD_DEFINE(environmental_task_id,
+K_THREAD_DEFINE(environmental_module_thread_id,
 		CONFIG_APP_ENVIRONMENTAL_THREAD_STACK_SIZE,
-		environmental_task, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0, 0);
+		env_module_thread, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0, 0);

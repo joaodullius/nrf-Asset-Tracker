@@ -1,11 +1,19 @@
 # Button module
 
-The button module provides button press event handling functionality for the application. It uses the `dk_buttons_and_leds` library to detect button presses and publishes these events through a zbus channel for other modules to consume.
+The Button module provides button press event handling functionality for the application. It uses the `dk_buttons_and_leds` library to detect button presses and publishes these events through a zbus channel for other modules to consume.
 
 ## Messages
 
-The button module communicates via the zbus channel `BUTTON_CHAN`.
+The Button module communicates through the zbus channel `button_chan`.
 
-### Output Messages
+### Output messages
 
-- The module publishes a message with payload of type `uint8_t` with the button number that has been pressed.
+The module publishes messages of type `button_msg` containing the following fields:
+
+- `type` - The type of button press (see message types below)
+- `button_number` - The button number that was pressed
+
+#### Message types
+
+- **`BUTTON_PRESS_SHORT`** - A short button press. Sent when a button is released before the long press timeout expires.
+- **`BUTTON_PRESS_LONG`** - A long button press. Sent when a button is held for the duration of the long press timeout (configurable via `CONFIG_APP_BUTTON_LONG_PRESS_TIMEOUT_MS`).

@@ -17,7 +17,7 @@ extern "C" {
 
 /* Channels provided by this module */
 ZBUS_CHAN_DECLARE(
-	ENVIRONMENTAL_CHAN
+	environmental_chan
 );
 
 enum environmental_msg_type {
@@ -47,6 +47,14 @@ struct environmental_msg {
 
 	/** Contains the current pressure in Pa. */
 	double pressure;
+
+	/** Timestamp when the sample was taken in milliseconds.
+	 *  This is either:
+	 * - Unix time in milliseconds if the system clock was synchronized at sampling time, or
+	 * - Uptime in milliseconds if the system clock was not synchronized at sampling time.
+	 * Only valid for ENVIRONMENTAL_SENSOR_SAMPLE_RESPONSE events.
+	 */
+	int64_t timestamp;
 };
 
 #define MSG_TO_ENVIRONMENTAL_MSG(_msg)	(*(const struct environmental_msg *)_msg)

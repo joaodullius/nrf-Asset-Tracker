@@ -4,9 +4,7 @@
 ##########################################################################################
 
 import os
-from utils.flash_tools import flash_device, reset_device
 import sys
-import pytest
 from utils.flash_tools import flash_device, reset_device
 
 sys.path.append(os.getcwd())
@@ -18,35 +16,40 @@ def test_sampling(dut_board, hex_file):
     flash_device(os.path.abspath(hex_file))
     dut_board.uart.xfactoryreset()
 
-    # Log patterns
-    pattern_location = "location_event_handler: Got location: lat:"
-    pattern_shadow_poll = "Requesting device shadow from the device"
-    pattern_environmental = "Environmental values sample request received, getting data"
-    pattern_fota_poll = "Checking for FOTA job..."
-    pattern_battery = "State of charge:"
-
     devicetype = os.getenv("DUT_DEVICE_TYPE")
 
-    pattern_list = [
-        pattern_location,
-        pattern_shadow_poll,
-        pattern_fota_poll,
-    ]
-    if devicetype == "thingy91x":
-        pattern_list.extend([pattern_battery, pattern_environmental])
-
-    # Cloud connection
     dut_board.uart.flush()
     reset_device()
-    dut_board.uart.wait_for_str("Connected to Cloud", timeout=120)
 
-    # Sampling
-    dut_board.uart.wait_for_str(pattern_list, timeout=120)
+    # Sampling happens at boot while disconnected
+    if devicetype == "thingy91x":
+        dut_board.uart.wait_for_str(
+            [
+                "Environmental values sample request received, getting data",
+                "State of charge:",
+                "WiFi APs",
+            ],
+            timeout=120,
+        )
 
-    # Extract coordinates from UART output
-    values = dut_board.uart.extract_value( \
-        r"location_event_handler: Got location: lat: ([\d.]+), lon: ([\d.]+), acc: ([\d.]+), method:")
-    assert values
+    dut_board.uart.wait_for_str_with_retries(
+        "Connected to Cloud", max_retries=3, timeout=240, reset_func=reset_device
+    )
 
-    lat, lon, acc = values
-    assert abs(float(lat) - 61.5) < 2 and abs(float(lon) - 10.5) < 1
+    # Stored data is dispatched to cloud upon connection
+    patterns_after_connect = [
+        "state_polling_for_update_entry",
+        "Configuration: Requesting device shadow desired from cloud",
+        "cloud: handle_cloud_location_request: Handling cloud location request",
+    ]
+
+    if devicetype == "thingy91x":
+        patterns_after_connect.extend([
+            "Battery data sent to cloud",
+            "Environmental data sent to cloud",
+        ])
+
+    dut_board.uart.wait_for_str(patterns_after_connect, timeout=120)
+
+    # Verify periodic sampling is scheduled after the first sample
+    dut_board.uart.wait_for_str("Next sample trigger in", timeout=30)

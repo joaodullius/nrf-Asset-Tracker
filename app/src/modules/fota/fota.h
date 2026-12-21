@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 /* Channels provided by this module */
-ZBUS_CHAN_DECLARE(FOTA_CHAN);
+ZBUS_CHAN_DECLARE(fota_chan);
 
 enum fota_msg_type {
 	/* Output message types */
@@ -43,6 +43,14 @@ enum fota_msg_type {
 
 	/* Event notified when the FOTA download has been canceled. */
 	FOTA_DOWNLOAD_CANCELED,
+
+	/* Event notified when the FOTA update has been rejected by the device,
+	 * for example wrong image signature or incompatible image.
+	 */
+	FOTA_DOWNLOAD_REJECTED,
+
+	/* Event notified when FOTA module is ready to use */
+	FOTA_MODULE_READY,
 
 	/* Input message types */
 

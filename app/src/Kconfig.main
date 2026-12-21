@@ -5,17 +5,25 @@
 #
 menu "App"
 
-config APP_MODULE_TRIGGER_TIMEOUT_SECONDS
-	int "Trigger timer timeout"
+config APP_SAMPLING_INTERVAL_SECONDS
+	int "Sampling interval"
 	default 600
 	help
-	  Timeout for the trigger timer. On timeout, the module will send triggers for
-	  sensor sampling, location search and polling of shadow and FOTA status from cloud.
+	  Interval in seconds that determines how often sensor and location data is
+	  collected.
 
-config APP_REQUEST_NETWORK_QUALITY
-	bool "Request network quality"
+config APP_CLOUD_UPDATE_INTERVAL_SECONDS
+	int "Cloud update interval"
+	default 3600
 	help
-	  Request network quality on triggers.
+	  Interval in seconds that controls how frequently the application
+	  updates cloud, performing cloud-related tasks such as:
+		* Polling the device shadow
+		* Checking for FOTA updates
+		* Transmitting buffered data to the cloud
+	  This option is typically set to a longer interval than
+	  CONFIG_APP_SAMPLING_INTERVAL_SECONDS to reduce
+	  power consumption while allowing data aggregation.
 
 config APP_WATCHDOG_TIMEOUT_SECONDS
 	int "Watchdog timeout"
@@ -36,6 +44,12 @@ config APP_MSG_PROCESSING_TIMEOUT_SECONDS
 	help
 	  Maximum time allowed for processing a single message in the module's state machine.
 	  The value must be smaller than CONFIG_APP_WATCHDOG_TIMEOUT_SECONDS.
+
+config APP_NTN_MODE
+	bool "Enable NTN mode"
+	default false
+	help
+	  Use Non-Terrestrial Network (NTN) for data transmission.
 
 module = APP
 module-str = APP

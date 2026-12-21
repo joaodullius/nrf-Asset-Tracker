@@ -25,11 +25,20 @@ FAKE_VALUE_FUNC(int, fota_download_cancel);
 FAKE_VOID_FUNC1(callback_t, int);
 
 ZBUS_MSG_SUBSCRIBER_DEFINE(fota_subscriber);
-ZBUS_CHAN_ADD_OBS(FOTA_CHAN, fota_subscriber, 0);
+ZBUS_CHAN_ADD_OBS(fota_chan, fota_subscriber, 0);
 
 LOG_MODULE_REGISTER(fota_module_test, 4);
 
 static struct nrf_cloud_fota_poll_ctx test_fota_ctx;
+
+/* NRF_MODEM_LIB_ON_INIT creates a structure with the callback.
+ * We can access it to invoke the modem init callback in tests.
+ */
+struct nrf_modem_lib_init_cb {
+	void (*callback)(int ret, void *ctx);
+	void *context;
+};
+extern struct nrf_modem_lib_init_cb nrf_modem_hook_fota_modem_init_hook;
 
 /* Forward declarations */
 static void event_expect(enum fota_msg_type expected_fota_type);
@@ -58,11 +67,27 @@ void setUp(void)
 	FFF_RESET_HISTORY();
 
 	nrf_cloud_fota_poll_init_fake.custom_fake = init_custom_fake;
+
+	const struct zbus_channel *chan;
+	enum fota_msg_type received_msg;
+
+	while (zbus_sub_wait_msg(&fota_subscriber, &chan, &received_msg, K_NO_WAIT) == 0) {
+		/* Purge all messages from the channel */
+	}
+
+	/* Initialize the fota module by calling the modem init callback
+	 * via the hook structure
+	 */
+	nrf_modem_hook_fota_modem_init_hook.callback(0,
+		nrf_modem_hook_fota_modem_init_hook.context);
+
+	/* Wait for initialization */
+	k_sleep(K_MSEC(100));
 }
 
 void tearDown(void)
 {
-	/* Check that no events are sent on FOTA_CHAN for some elongated amount of time */
+	/* Check that no events are sent on fota_chan for some elongated amount of time */
 	no_events_expect(3600);
 
 	/* Reset DuTs internal state between each test case */
@@ -87,7 +112,7 @@ static void event_expect(enum fota_msg_type expected_fota_type)
 		return;
 	}
 
-	if (chan != &FOTA_CHAN) {
+	if (chan != &fota_chan) {
 		LOG_ERR("Received message from wrong channel");
 		TEST_FAIL();
 	}
@@ -113,7 +138,7 @@ static void no_events_expect(uint32_t time_in_seconds)
 
 static void event_send(enum fota_msg_type msg)
 {
-	int err = zbus_chan_pub(&FOTA_CHAN, &msg, K_SECONDS(1));
+	int err = zbus_chan_pub(&fota_chan, &msg, K_SECONDS(1));
 
 	TEST_ASSERT_EQUAL(0, err);
 }
@@ -126,6 +151,11 @@ static void invoke_nrf_cloud_fota_callback_stub_status(enum nrf_cloud_fota_statu
 static void invoke_nrf_cloud_fota_callback_stub_reboot(enum nrf_cloud_fota_reboot_status status)
 {
 	test_fota_ctx.reboot_fn(status);
+}
+
+void test_fota_module_should_publish_ready(void)
+{
+	event_expect(FOTA_MODULE_READY);
 }
 
 void test_fota_module_should_return_no_available_job(void)
@@ -220,6 +250,102 @@ void test_fota_module_should_fail_on_cancellation(void)
 	/* 3. Download canceled */
 	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_CANCELED);
 	event_expect(FOTA_DOWNLOAD_CANCELED);
+}
+
+void test_fota_module_should_fail_on_rejection(void)
+{
+	/* Given */
+	nrf_cloud_fota_poll_process_fake.return_val = 0;
+
+	/* 1. Poll for update */
+	event_send(FOTA_POLL_REQUEST);
+	event_expect(FOTA_POLL_REQUEST);
+
+	/* 2. Downloading update */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_DOWNLOADING);
+	event_expect(FOTA_DOWNLOADING_UPDATE);
+
+	/* 3. Download rejected */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_REJECTED);
+	event_expect(FOTA_DOWNLOAD_REJECTED);
+}
+
+void test_fota_module_should_restart_after_cancellation(void)
+{
+	/* Given */
+	nrf_cloud_fota_poll_process_fake.return_val = 0;
+	nrf_cloud_fota_poll_update_apply_fake.return_val = 0;
+
+	/* 1. Poll for first update */
+	event_send(FOTA_POLL_REQUEST);
+	event_expect(FOTA_POLL_REQUEST);
+
+	/* 2. Downloading update */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_DOWNLOADING);
+	event_expect(FOTA_DOWNLOADING_UPDATE);
+
+	/* 3. Download canceled */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_CANCELED);
+	event_expect(FOTA_DOWNLOAD_CANCELED);
+
+	/* 4. Poll for second update - should work after cancellation */
+	event_send(FOTA_POLL_REQUEST);
+	event_expect(FOTA_POLL_REQUEST);
+
+	/* 5. Downloading second update */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_DOWNLOADING);
+	event_expect(FOTA_DOWNLOADING_UPDATE);
+
+	/* 6. Download succeeded, validation needed */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_FMFU_VALIDATION_NEEDED);
+	event_expect(FOTA_IMAGE_APPLY_NEEDED);
+
+	/* 7. Apply image */
+	event_send(FOTA_IMAGE_APPLY);
+	event_expect(FOTA_IMAGE_APPLY);
+
+	/* 8. Reboot needed */
+	invoke_nrf_cloud_fota_callback_stub_reboot(FOTA_REBOOT_SUCCESS);
+	event_expect(FOTA_SUCCESS_REBOOT_NEEDED);
+}
+
+void test_fota_module_should_restart_after_rejection(void)
+{
+	/* Given */
+	nrf_cloud_fota_poll_process_fake.return_val = 0;
+	nrf_cloud_fota_poll_update_apply_fake.return_val = 0;
+
+	/* 1. Poll for first update */
+	event_send(FOTA_POLL_REQUEST);
+	event_expect(FOTA_POLL_REQUEST);
+
+	/* 2. Downloading update */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_DOWNLOADING);
+	event_expect(FOTA_DOWNLOADING_UPDATE);
+
+	/* 3. Download rejected */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_REJECTED);
+	event_expect(FOTA_DOWNLOAD_REJECTED);
+
+	/* 4. Poll for second update - should work after rejection */
+	event_send(FOTA_POLL_REQUEST);
+	event_expect(FOTA_POLL_REQUEST);
+
+	/* 5. Downloading second update */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_DOWNLOADING);
+	event_expect(FOTA_DOWNLOADING_UPDATE);
+
+	/* 6. Download succeeded, validation needed */
+	invoke_nrf_cloud_fota_callback_stub_status(NRF_CLOUD_FOTA_FMFU_VALIDATION_NEEDED);
+	event_expect(FOTA_IMAGE_APPLY_NEEDED);
+
+	/* 7. Apply image */
+	event_send(FOTA_IMAGE_APPLY);
+	event_expect(FOTA_IMAGE_APPLY);
+
+	/* 8. Reboot needed */
+	invoke_nrf_cloud_fota_callback_stub_reboot(FOTA_REBOOT_SUCCESS);
+	event_expect(FOTA_SUCCESS_REBOOT_NEEDED);
 }
 
 /* This is required to be added to each test. That is because unity's

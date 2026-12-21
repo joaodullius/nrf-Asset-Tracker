@@ -16,8 +16,12 @@
 #include <nrf_cloud_fota.h>
 #include <zephyr/smf.h>
 #include <net/fota_download.h>
+#include <modem/nrf_modem_lib.h>
 
 #include "app_common.h"
+#ifdef CONFIG_APP_INSPECT_SHELL
+#include "app_inspect.h"
+#endif /* CONFIG_APP_INSPECT_SHELL */
 #include "fota.h"
 
 /* Register log module */
@@ -33,7 +37,7 @@ BUILD_ASSERT(CONFIG_APP_FOTA_WATCHDOG_TIMEOUT_SECONDS >
 ZBUS_MSG_SUBSCRIBER_DEFINE(fota);
 
 /* Define FOTA channel */
-ZBUS_CHAN_DEFINE(FOTA_CHAN,
+ZBUS_CHAN_DEFINE(fota_chan,
 		 enum fota_msg_type,
 		 NULL,
 		 NULL,
@@ -41,18 +45,48 @@ ZBUS_CHAN_DEFINE(FOTA_CHAN,
 		 ZBUS_MSG_INIT(0)
 );
 
-/* Observe channels */
-ZBUS_CHAN_ADD_OBS(FOTA_CHAN, fota, 0);
+/* Private channel message types for internal state management. */
+enum priv_fota_msg {
+	/* Modem has completed initialization. */
+	FOTA_PRIV_MODEM_INITIALIZED,
+};
 
-#define MAX_MSG_SIZE sizeof(enum fota_msg_type)
+/* Create private fota channel for internal messaging that is not intended for external use. */
+ZBUS_CHAN_DEFINE(priv_fota_chan,
+		 enum priv_fota_msg,
+		 NULL,
+		 NULL,
+		 ZBUS_OBSERVERS_EMPTY,
+		 ZBUS_MSG_INIT(0)
+);
 
-/* FOTA support context */
-static void fota_reboot(enum nrf_cloud_fota_reboot_status status);
-static void fota_status(enum nrf_cloud_fota_status status, const char *const status_details);
+/* Define the channels that the module subscribes to, their associated message types
+ * and the subscriber that will receive the messages on the channel.
+ */
+#define CHANNEL_LIST(X)							\
+	X(fota_chan,		enum fota_msg_type)			\
+	X(priv_fota_chan,	enum priv_fota_msg)			\
 
+/* Calculate the maximum message size from the list of channels */
+#define MAX_MSG_SIZE			MAX_MSG_SIZE_FROM_LIST(CHANNEL_LIST)
+
+/* Add the fota subscriber as observer to all the channels in the list. */
+#define ADD_OBSERVERS(_chan, _type)	ZBUS_CHAN_ADD_OBS(_chan, fota, 0);
+
+/*
+ * Expand to a call to ZBUS_CHAN_ADD_OBS for each channel in the list.
+ * Example: ZBUS_CHAN_ADD_OBS(fota_chan, fota, 0);
+ */
+CHANNEL_LIST(ADD_OBSERVERS)
+
+/* State machine */
+
+/* FOTA module states */
 enum fota_module_state {
 	/* The module is initialized and running */
 	STATE_RUNNING,
+		/* The module is waiting for modem initialization */
+		STATE_WAITING_FOR_MODEM_INIT,
 		/* The module is waiting for a poll request */
 		STATE_WAITING_FOR_POLL_REQUEST,
 		/* The module is polling for an update */
@@ -69,10 +103,10 @@ enum fota_module_state {
 		STATE_CANCELING,
 };
 
-/* User defined state object.
- * Used to transfer data between state changes.
+/* State object.
+ * Used to transfer context data between state changes.
  */
-struct fota_state {
+struct fota_state_object {
 	/* This must be first */
 	struct smf_ctx ctx;
 
@@ -86,29 +120,24 @@ struct fota_state {
 	struct nrf_cloud_fota_poll_ctx fota_ctx;
 };
 
-/* Forward declarations */
-static void state_running_entry(void *o);
-static void state_running_run(void *o);
-
-static void state_waiting_for_poll_request_entry(void *o);
-static void state_waiting_for_poll_request_run(void *o);
-
-static void state_polling_for_update_entry(void *o);
-static void state_polling_for_update_run(void *o);
-
-static void state_downloading_update_entry(void *o);
-static void state_downloading_update_run(void *o);
-
-static void state_waiting_for_image_apply_entry(void *o);
-static void state_waiting_for_image_apply_run(void *o);
-
-static void state_image_applying_entry(void *o);
-static void state_image_applying_run(void *o);
-
-static void state_reboot_pending_entry(void *o);
-
-static void state_canceling_entry(void *o);
-static void state_canceling_run(void *o);
+/* Forward declarations of state handlers */
+static void state_running_entry(void *obj);
+static enum smf_state_result state_running_run(void *obj);
+static void state_waiting_for_modem_init_entry(void *obj);
+static enum smf_state_result state_waiting_for_modem_init_run(void *obj);
+static void state_waiting_for_poll_request_entry(void *obj);
+static enum smf_state_result state_waiting_for_poll_request_run(void *obj);
+static void state_polling_for_update_entry(void *obj);
+static enum smf_state_result state_polling_for_update_run(void *obj);
+static void state_downloading_update_entry(void *obj);
+static enum smf_state_result state_downloading_update_run(void *obj);
+static void state_waiting_for_image_apply_entry(void *obj);
+static enum smf_state_result state_waiting_for_image_apply_run(void *obj);
+static void state_image_applying_entry(void *obj);
+static enum smf_state_result state_image_applying_run(void *obj);
+static void state_reboot_pending_entry(void *obj);
+static void state_canceling_entry(void *obj);
+static enum smf_state_result state_canceling_run(void *obj);
 
 static const struct smf_state states[] = {
 	[STATE_RUNNING] =
@@ -116,7 +145,13 @@ static const struct smf_state states[] = {
 				 state_running_run,
 				 NULL,
 				 NULL,	/* No parent state */
-				 &states[STATE_WAITING_FOR_POLL_REQUEST]),
+				 &states[STATE_WAITING_FOR_MODEM_INIT]),
+	[STATE_WAITING_FOR_MODEM_INIT] =
+		SMF_CREATE_STATE(state_waiting_for_modem_init_entry,
+				 state_waiting_for_modem_init_run,
+				 NULL,
+				 &states[STATE_RUNNING],
+				 NULL), /* No initial transition */
 	[STATE_WAITING_FOR_POLL_REQUEST] =
 		SMF_CREATE_STATE(state_waiting_for_poll_request_entry,
 				 state_waiting_for_poll_request_run,
@@ -161,7 +196,67 @@ static const struct smf_state states[] = {
 				 NULL),
 };
 
-/* Private functions */
+#if defined(CONFIG_APP_INSPECT_SHELL)
+static struct fota_state_object *fota_state_ctx;
+
+static const char *fota_state_to_string(enum fota_module_state state)
+{
+	switch (state) {
+	case STATE_RUNNING:
+		return "STATE_RUNNING";
+	case STATE_WAITING_FOR_MODEM_INIT:
+		return "STATE_WAITING_FOR_MODEM_INIT";
+	case STATE_WAITING_FOR_POLL_REQUEST:
+		return "STATE_WAITING_FOR_POLL_REQUEST";
+	case STATE_POLLING_FOR_UPDATE:
+		return "STATE_POLLING_FOR_UPDATE";
+	case STATE_DOWNLOADING_UPDATE:
+		return "STATE_DOWNLOADING_UPDATE";
+	case STATE_WAITING_FOR_IMAGE_APPLY:
+		return "STATE_WAITING_FOR_IMAGE_APPLY";
+	case STATE_IMAGE_APPLYING:
+		return "STATE_IMAGE_APPLYING";
+	case STATE_REBOOT_PENDING:
+		return "STATE_REBOOT_PENDING";
+	case STATE_CANCELING:
+		return "STATE_CANCELING";
+	default:
+		return "STATE_UNKNOWN";
+	}
+}
+
+APP_INSPECT_MODULE_REGISTER_STATE(fota,
+				  fota_state_ctx,
+				  states,
+				  enum fota_module_state,
+				  fota_state_to_string);
+#endif /* CONFIG_APP_INSPECT_SHELL */
+
+static void on_modem_init(int ret, void *ctx)
+{
+	int err;
+	enum priv_fota_msg msg = FOTA_PRIV_MODEM_INITIALIZED;
+
+	ARG_UNUSED(ctx);
+
+	if (ret) {
+		LOG_ERR("Modem init failed: %d, fota module cannot initialize", ret);
+
+		return;
+	}
+
+	err = zbus_chan_pub(&priv_fota_chan, &msg, K_SECONDS(1));
+	if (err) {
+		LOG_ERR("zbus_chan_pub, error: %d", err);
+		SEND_FATAL_ERROR();
+
+		return;
+	}
+}
+
+NRF_MODEM_LIB_ON_INIT(fota_modem_init_hook, on_modem_init, NULL);
+
+/* FOTA support functions */
 
 static void fota_reboot(enum nrf_cloud_fota_reboot_status status)
 {
@@ -170,7 +265,7 @@ static void fota_reboot(enum nrf_cloud_fota_reboot_status status)
 
 	LOG_DBG("Reboot requested with FOTA status %d", status);
 
-	err = zbus_chan_pub(&FOTA_CHAN, &evt, K_SECONDS(1));
+	err = zbus_chan_pub(&fota_chan, &evt, PUB_TIMEOUT);
 	if (err) {
 		LOG_DBG("zbus_chan_pub, error: %d", err);
 		SEND_FATAL_ERROR();
@@ -200,6 +295,11 @@ static void fota_status(enum nrf_cloud_fota_status status, const char *const sta
 
 		evt = FOTA_DOWNLOAD_CANCELED;
 		break;
+	case NRF_CLOUD_FOTA_REJECTED:
+		LOG_WRN("Firmware update rejected");
+
+		evt = FOTA_DOWNLOAD_REJECTED;
+		break;
 	case NRF_CLOUD_FOTA_TIMED_OUT:
 		LOG_WRN("Firmware download timed out");
 
@@ -223,14 +323,14 @@ static void fota_status(enum nrf_cloud_fota_status status, const char *const sta
 		return;
 	}
 
-	err = zbus_chan_pub(&FOTA_CHAN, &evt, K_SECONDS(1));
+	err = zbus_chan_pub(&fota_chan, &evt, PUB_TIMEOUT);
 	if (err) {
 		LOG_ERR("zbus_chan_pub, error: %d", err);
 		SEND_FATAL_ERROR();
 	}
 }
 
-static void task_wdt_callback(int channel_id, void *user_data)
+static void fota_wdt_callback(int channel_id, void *user_data)
 {
 	LOG_ERR("Watchdog expired, Channel: %d, Thread: %s",
 		channel_id, k_thread_name_get((k_tid_t)user_data));
@@ -240,10 +340,10 @@ static void task_wdt_callback(int channel_id, void *user_data)
 
 /* State handlers */
 
-static void state_running_entry(void *o)
+static void state_running_entry(void *obj)
 {
 	int err;
-	struct fota_state *state_object = o;
+	struct fota_state_object *state_object = obj;
 
 	LOG_DBG("%s", __func__);
 
@@ -253,178 +353,232 @@ static void state_running_entry(void *o)
 		LOG_ERR("nrf_cloud_fota_poll_init failed: %d", err);
 		SEND_FATAL_ERROR();
 	}
-
-	/* Process pending FOTA job, the FOTA type is returned */
-	err = nrf_cloud_fota_poll_process_pending(&state_object->fota_ctx);
-	if (err < 0) {
-		LOG_ERR("nrf_cloud_fota_poll_process_pending failed: %d", err);
-		SEND_FATAL_ERROR();
-	}
 }
 
-static void state_running_run(void *o)
+static enum smf_state_result state_running_run(void *obj)
 {
-	const struct fota_state *state_object = (const struct fota_state *)o;
+	struct fota_state_object const *state_object = obj;
 
-	if (&FOTA_CHAN == state_object->chan) {
+	if (&fota_chan == state_object->chan) {
 		const enum fota_msg_type msg_type = MSG_TO_FOTA_TYPE(state_object->msg_buf);
 
 		if (msg_type == FOTA_DOWNLOAD_CANCEL) {
 			smf_set_state(SMF_CTX(state_object), &states[STATE_CANCELING]);
+
+			return SMF_EVENT_HANDLED;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-static void state_waiting_for_poll_request_entry(void *o)
+static void state_waiting_for_modem_init_entry(void *obj)
 {
-	ARG_UNUSED(o);
+	ARG_UNUSED(obj);
+
+	LOG_DBG("%s", __func__);
+	LOG_DBG("Waiting for modem initialization before processing pending FOTA job");
+}
+
+static enum smf_state_result state_waiting_for_modem_init_run(void *obj)
+{
+	struct fota_state_object *state_object = obj;
+
+	if (&priv_fota_chan == state_object->chan) {
+		const enum priv_fota_msg msg_type =
+			*(const enum priv_fota_msg *)(state_object->msg_buf);
+
+		/* Wait for modem initialization to complete before processing pending FOTA job.
+		 * This ensures the modem DFU result callback has been invoked.
+		 */
+		if (msg_type == FOTA_PRIV_MODEM_INITIALIZED) {
+			LOG_DBG("Modem initialized, processing pending FOTA job");
+
+			int err = nrf_cloud_fota_poll_process_pending(&state_object->fota_ctx);
+
+			if (err < 0) {
+				LOG_ERR("nrf_cloud_fota_poll_process_pending failed: %d", err);
+				SEND_FATAL_ERROR();
+			}
+
+			const enum fota_msg_type msg = FOTA_MODULE_READY;
+
+			err = zbus_chan_pub(&fota_chan, &msg, PUB_TIMEOUT);
+			if (err) {
+				LOG_ERR("zbus_chan_pub, error: %d", err);
+				SEND_FATAL_ERROR();
+			}
+
+			smf_set_state(SMF_CTX(state_object),
+				      &states[STATE_WAITING_FOR_POLL_REQUEST]);
+
+			return SMF_EVENT_HANDLED;
+		}
+	}
+
+	return SMF_EVENT_PROPAGATE;
+}
+
+static void state_waiting_for_poll_request_entry(void *obj)
+{
+	ARG_UNUSED(obj);
 
 	LOG_DBG("%s", __func__);
 }
 
-static void state_waiting_for_poll_request_run(void *o)
+static enum smf_state_result state_waiting_for_poll_request_run(void *obj)
 {
-	const struct fota_state *state_object = (const struct fota_state *)o;
+	struct fota_state_object const *state_object = obj;
 
-	if (&FOTA_CHAN == state_object->chan) {
+	if (&fota_chan == state_object->chan) {
 		const enum fota_msg_type msg_type = MSG_TO_FOTA_TYPE(state_object->msg_buf);
 
 		if (msg_type == FOTA_POLL_REQUEST) {
 			smf_set_state(SMF_CTX(state_object), &states[STATE_POLLING_FOR_UPDATE]);
+
+			return SMF_EVENT_HANDLED;
 		} else if (msg_type == FOTA_DOWNLOAD_CANCEL) {
 			LOG_DBG("No ongoing FOTA update, nothing to cancel");
 
-			smf_set_handled(SMF_CTX(state_object));
+			return SMF_EVENT_HANDLED;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-static void state_polling_for_update_entry(void *o)
+static void state_polling_for_update_entry(void *obj)
 {
-	struct fota_state *state_object = o;
+	struct fota_state_object *state_object = obj;
 
 	LOG_DBG("%s", __func__);
 
 	/* Start the FOTA processing */
 	int err = nrf_cloud_fota_poll_process(&state_object->fota_ctx);
 
-	switch (err) {
-	case -EAGAIN:
+	if (err == -EINVAL) {
+		LOG_DBG("nrf_cloud_fota_poll_process, error: %d", err);
+		SEND_FATAL_ERROR();
+
+		return;
+	} else if (err) {
 		LOG_DBG("No FOTA job available");
 
 		enum fota_msg_type evt = FOTA_NO_AVAILABLE_UPDATE;
 
-		err = zbus_chan_pub(&FOTA_CHAN, &evt, K_SECONDS(1));
+		err = zbus_chan_pub(&fota_chan, &evt, PUB_TIMEOUT);
 		if (err) {
 			LOG_ERR("zbus_chan_pub, error: %d", err);
 			SEND_FATAL_ERROR();
 		}
-		break;
-	case -ENOTRECOVERABLE:
-		__fallthrough;
-	case -ENETUNREACH:
-		LOG_WRN("Failed to poll for a FOTA update, network is unreachable");
-		break;
-	case -ENOENT:
-		LOG_DBG("FOTA job finished, status reported to nRF Cloud");
-		break;
-	case 0:
-		LOG_DBG("Job available, FOTA processing started");
-		break;
-	default:
-		LOG_ERR("nrf_cloud_fota_poll_process, error: %d", err);
-		SEND_FATAL_ERROR();
-		break;
+
+		return;
 	}
+
+	LOG_DBG("Job available, FOTA processing started");
 }
 
-static void state_polling_for_update_run(void *o)
+static enum smf_state_result state_polling_for_update_run(void *obj)
 {
-	const struct fota_state *state_object = (const struct fota_state *)o;
+	struct fota_state_object const *state_object = obj;
 
-	if (&FOTA_CHAN == state_object->chan) {
+	if (&fota_chan == state_object->chan) {
 		const enum fota_msg_type evt = MSG_TO_FOTA_TYPE(state_object->msg_buf);
 
 		switch (evt) {
 		case FOTA_DOWNLOADING_UPDATE:
 			smf_set_state(SMF_CTX(state_object), &states[STATE_DOWNLOADING_UPDATE]);
-			break;
+
+			return SMF_EVENT_HANDLED;
 		case FOTA_NO_AVAILABLE_UPDATE:
 			smf_set_state(SMF_CTX(state_object),
 					      &states[STATE_WAITING_FOR_POLL_REQUEST]);
-			break;
+
+			return SMF_EVENT_HANDLED;
 		case FOTA_DOWNLOAD_CANCEL:
 			LOG_DBG("No ongoing FOTA update, nothing to cancel");
 
-			smf_set_handled(SMF_CTX(state_object));
-			break;
+			return SMF_EVENT_HANDLED;
 		default:
 			/* Don't care */
 			break;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-static void state_downloading_update_entry(void *o)
+static void state_downloading_update_entry(void *obj)
 {
-	ARG_UNUSED(o);
+	ARG_UNUSED(obj);
 
 	LOG_DBG("%s", __func__);
 }
 
-static void state_downloading_update_run(void *o)
+static enum smf_state_result state_downloading_update_run(void *obj)
 {
-	const struct fota_state *state_object = (const struct fota_state *)o;
+	struct fota_state_object const *state_object = obj;
 
-	if (&FOTA_CHAN == state_object->chan) {
+	if (&fota_chan == state_object->chan) {
 		const enum fota_msg_type evt = MSG_TO_FOTA_TYPE(state_object->msg_buf);
 
 		switch (evt) {
 		case FOTA_IMAGE_APPLY_NEEDED:
 			smf_set_state(SMF_CTX(state_object),
 					      &states[STATE_WAITING_FOR_IMAGE_APPLY]);
-			break;
+
+			return SMF_EVENT_HANDLED;
 		case FOTA_SUCCESS_REBOOT_NEEDED:
 			smf_set_state(SMF_CTX(state_object), &states[STATE_REBOOT_PENDING]);
-			break;
+
+			return SMF_EVENT_HANDLED;
 		case FOTA_DOWNLOAD_CANCELED:
+			__fallthrough;
+		case FOTA_DOWNLOAD_REJECTED:
 			__fallthrough;
 		case FOTA_DOWNLOAD_TIMED_OUT:
 			__fallthrough;
 		case FOTA_DOWNLOAD_FAILED:
 			smf_set_state(SMF_CTX(state_object),
 					      &states[STATE_WAITING_FOR_POLL_REQUEST]);
-			break;
+
+			return SMF_EVENT_HANDLED;
 		default:
 			/* Don't care */
 			break;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-static void state_waiting_for_image_apply_entry(void *o)
+static void state_waiting_for_image_apply_entry(void *obj)
 {
-	ARG_UNUSED(o);
+	ARG_UNUSED(obj);
 
 	LOG_DBG("%s", __func__);
 }
 
-static void state_waiting_for_image_apply_run(void *o)
+static enum smf_state_result state_waiting_for_image_apply_run(void *obj)
 {
-	struct fota_state *state_object = o;
+	struct fota_state_object *state_object = obj;
 
-	if (&FOTA_CHAN == state_object->chan) {
+	if (&fota_chan == state_object->chan) {
 		const enum fota_msg_type evt = MSG_TO_FOTA_TYPE(state_object->msg_buf);
 
 		if (evt == FOTA_IMAGE_APPLY) {
 			smf_set_state(SMF_CTX(state_object), &states[STATE_IMAGE_APPLYING]);
+
+			return SMF_EVENT_HANDLED;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-static void state_image_applying_entry(void *o)
+static void state_image_applying_entry(void *obj)
 {
-	struct fota_state *state_object = o;
+	struct fota_state_object *state_object = obj;
 
 	LOG_DBG("Applying downloaded firmware image");
 
@@ -437,31 +591,35 @@ static void state_image_applying_entry(void *o)
 	}
 }
 
-static void state_image_applying_run(void *o)
+static enum smf_state_result state_image_applying_run(void *obj)
 {
-	const struct fota_state *state_object = (const struct fota_state *)o;
+	struct fota_state_object const *state_object = obj;
 
-	if (&FOTA_CHAN == state_object->chan) {
+	if (&fota_chan == state_object->chan) {
 		const enum fota_msg_type evt = MSG_TO_FOTA_TYPE(state_object->msg_buf);
 
 		if (evt == FOTA_SUCCESS_REBOOT_NEEDED) {
 			smf_set_state(SMF_CTX(state_object), &states[STATE_REBOOT_PENDING]);
+
+			return SMF_EVENT_HANDLED;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-static void state_reboot_pending_entry(void *o)
+static void state_reboot_pending_entry(void *obj)
 {
-	ARG_UNUSED(o);
+	ARG_UNUSED(obj);
 
 	LOG_DBG("Waiting for the application to reboot in order to apply the update");
 }
 
-static void state_canceling_entry(void *o)
+static void state_canceling_entry(void *obj)
 {
 	int err;
 
-	ARG_UNUSED(o);
+	ARG_UNUSED(obj);
 
 	LOG_DBG("%s", __func__);
 	LOG_DBG("Canceling download");
@@ -473,23 +631,25 @@ static void state_canceling_entry(void *o)
 	}
 }
 
-static void state_canceling_run(void *o)
+static enum smf_state_result state_canceling_run(void *obj)
 {
-	const struct fota_state *state_object = (const struct fota_state *)o;
+	struct fota_state_object const *state_object = obj;
 
-	if (&FOTA_CHAN == state_object->chan) {
+	if (&fota_chan == state_object->chan) {
 		const enum fota_msg_type msg = MSG_TO_FOTA_TYPE(state_object->msg_buf);
 
 		if (msg == FOTA_DOWNLOAD_CANCELED) {
 			smf_set_state(SMF_CTX(state_object),
 					      &states[STATE_WAITING_FOR_POLL_REQUEST]);
+
+			return SMF_EVENT_HANDLED;
 		}
 	}
+
+	return SMF_EVENT_PROPAGATE;
 }
 
-/* End of state handlers */
-
-static void fota_task(void)
+static void fota_module_thread(void)
 {
 	int err;
 	int task_wdt_id;
@@ -497,14 +657,23 @@ static void fota_task(void)
 	const uint32_t execution_time_ms =
 		(CONFIG_APP_FOTA_MSG_PROCESSING_TIMEOUT_SECONDS * MSEC_PER_SEC);
 	const k_timeout_t zbus_wait_ms = K_MSEC(wdt_timeout_ms - execution_time_ms);
-	struct fota_state fota_state = {
+	static struct fota_state_object fota_state = {
 		.fota_ctx.reboot_fn = fota_reboot,
 		.fota_ctx.status_fn = fota_status,
 	};
 
+#if defined(CONFIG_APP_INSPECT_SHELL)
+	fota_state_ctx = &fota_state;
+#endif /* CONFIG_APP_INSPECT_SHELL */
+
 	LOG_DBG("FOTA module task started");
 
-	task_wdt_id = task_wdt_add(wdt_timeout_ms, task_wdt_callback, (void *)k_current_get());
+	task_wdt_id = task_wdt_add(wdt_timeout_ms, fota_wdt_callback, (void *)k_current_get());
+	if (task_wdt_id < 0) {
+		LOG_ERR("Failed to add task to watchdog: %d", task_wdt_id);
+		SEND_FATAL_ERROR();
+		return;
+	}
 
 	smf_set_initial(SMF_CTX(&fota_state), &states[STATE_RUNNING]);
 
@@ -534,6 +703,6 @@ static void fota_task(void)
 	}
 }
 
-K_THREAD_DEFINE(fota_task_id,
+K_THREAD_DEFINE(fota_module_thread_id,
 		CONFIG_APP_FOTA_THREAD_STACK_SIZE,
-		fota_task, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0, 0);
+		fota_module_thread, NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0, 0);

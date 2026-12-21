@@ -16,7 +16,7 @@ extern "C" {
 
 /* Channels provided by this module */
 ZBUS_CHAN_DECLARE(
-	POWER_CHAN
+	power_chan
 );
 
 enum power_msg_type {
@@ -26,6 +26,9 @@ enum power_msg_type {
 	 * .percentage field of the message.
 	 */
 	POWER_BATTERY_PERCENTAGE_SAMPLE_RESPONSE = 0x1,
+
+	/* Power module is ready to use */
+	POWER_MODULE_READY,
 
 	/* Input message types */
 
@@ -40,9 +43,24 @@ struct power_msg {
 
 	/** Contains the current charge of the battery in percentage. */
 	double percentage;
+
+	/** True if the battery is charging, false otherwise. */
+	bool charging;
+
+	/** Voltage in volts. */
+	double voltage;
+
+	/** Timestamp when the sample was taken in milliseconds.
+	 *  This is either:
+	 * - Unix time in milliseconds if the system clock was synchronized at sampling time, or
+	 * - Uptime in milliseconds if the system clock was not synchronized at sampling time.
+	 * Only valid for POWER_BATTERY_PERCENTAGE_SAMPLE_RESPONSE events.
+	 */
+	int64_t timestamp;
 };
 
 #define MSG_TO_POWER_MSG(_msg)	(*(const struct power_msg *)_msg)
+#define MSG_TO_POWER_MSG_PTR(_msg)	((const struct power_msg *)_msg)
 
 #ifdef __cplusplus
 }

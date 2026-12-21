@@ -9,15 +9,16 @@ cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(power_module_test)
 
-test_runner_generate(src/main.c)
+test_runner_generate(src/power_module_test.c)
 
 set(ASSET_TRACKER_TEMPLATE_DIR ../../..)
 
 target_sources(app
   PRIVATE
-  src/main.c
+  src/power_module_test.c
   src/redef.c
   ${ASSET_TRACKER_TEMPLATE_DIR}/app/src/modules/power/power.c
+  ${ASSET_TRACKER_TEMPLATE_DIR}/app/src/modules/power/fuel_gauge_state.c
 )
 
 target_include_directories(app PRIVATE src)
@@ -26,6 +27,7 @@ zephyr_include_directories(${ZEPHYR_BASE}/include/zephyr/)
 zephyr_include_directories(${ZEPHYR_BASE}/include/zephyr/drivers/mfd/)
 zephyr_include_directories(${ZEPHYR_NRFXLIB_MODULE_DIR}/nrf_fuel_gauge/include/)
 zephyr_include_directories(${ZEPHYR_BASE}/subsys/testsuite/include)
+zephyr_include_directories(${ZEPHYR_BASE}/../nrfxlib/nrf_modem/include)
 zephyr_include_directories(${ASSET_TRACKER_TEMPLATE_DIR}/app/src/common)
 zephyr_include_directories(${ASSET_TRACKER_TEMPLATE_DIR}/app/src/modules/cloud)
 zephyr_include_directories(${ASSET_TRACKER_TEMPLATE_DIR}/app/src/modules/power)

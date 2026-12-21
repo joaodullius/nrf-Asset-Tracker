@@ -15,113 +15,93 @@
 #include "power.h"
 #include "network.h"
 #include "environmental.h"
-#include "cloud_module.h"
+#include "cloud.h"
 #include "fota.h"
 #include "location.h"
 #include "led.h"
+#include "button.h"
+#include "storage.h"
 #include "checks.h"
-
-/* Define the channels for testing */
-ZBUS_CHAN_DEFINE(POWER_CHAN,
-		 struct power_msg,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(0)
-);
-ZBUS_CHAN_DEFINE(BUTTON_CHAN,
-		 uint8_t,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(0)
-);
-ZBUS_CHAN_DEFINE(NETWORK_CHAN,
-		 struct network_msg,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(.type = NETWORK_DISCONNECTED)
-);
-ZBUS_CHAN_DEFINE(CLOUD_CHAN,
-		 struct cloud_msg,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(.type = CLOUD_DISCONNECTED)
-);
-ZBUS_CHAN_DEFINE(ENVIRONMENTAL_CHAN,
-		 struct environmental_msg,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(0)
-);
-ZBUS_CHAN_DEFINE(FOTA_CHAN,
-		 enum fota_msg_type,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(0)
-);
-ZBUS_CHAN_DEFINE(LOCATION_CHAN,
-		 enum location_msg_type,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(0)
-);
-ZBUS_CHAN_DEFINE(LED_CHAN,
-		 struct led_msg,
-		 NULL,
-		 NULL,
-		 ZBUS_OBSERVERS_EMPTY,
-		 ZBUS_MSG_INIT(0)
-);
-
+#include "cbor_helper.h"
 
 DEFINE_FFF_GLOBALS;
 
-#define HOUR_IN_SECONDS	3600
+#define HOUR_IN_SECONDS 3600
 #define WEEK_IN_SECONDS HOUR_IN_SECONDS * 24 * 7
 
 FAKE_VALUE_FUNC(int, dk_buttons_init, button_handler_t);
 FAKE_VALUE_FUNC(int, task_wdt_feed, int);
 FAKE_VALUE_FUNC(int, task_wdt_add, uint32_t, task_wdt_callback_t, void *);
-FAKE_VOID_FUNC(date_time_register_handler, date_time_evt_handler_t);
 FAKE_VOID_FUNC(sys_reboot, int);
 
-LOG_MODULE_REGISTER(trigger_module_test, 4);
+LOG_MODULE_REGISTER(main_module_test, 4);
 
-void setUp(void)
-{
-	RESET_FAKE(dk_buttons_init);
-	RESET_FAKE(task_wdt_feed);
-	RESET_FAKE(task_wdt_add);
-	RESET_FAKE(date_time_register_handler);
-	RESET_FAKE(sys_reboot);
+/* Define the channels for testing */
+ZBUS_CHAN_DEFINE(power_chan,
+	struct power_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(0)
+);
+ZBUS_CHAN_DEFINE(button_chan,
+	struct button_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(0)
+);
+ZBUS_CHAN_DEFINE(network_chan,
+	struct network_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(.type = NETWORK_DISCONNECTED)
+);
+ZBUS_CHAN_DEFINE(cloud_chan,
+	struct cloud_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(.type = CLOUD_DISCONNECTED)
+);
+ZBUS_CHAN_DEFINE(environmental_chan,
+	struct environmental_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(0)
+);
+ZBUS_CHAN_DEFINE(fota_chan,
+	enum fota_msg_type,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(0)
+);
+ZBUS_CHAN_DEFINE(location_chan,
+	struct location_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(0)
+);
+ZBUS_CHAN_DEFINE(led_chan,
+	struct led_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(0)
+);
+ZBUS_CHAN_DEFINE(storage_chan,
+	struct storage_msg,
+	NULL,
+	NULL,
+	ZBUS_OBSERVERS_EMPTY,
+	ZBUS_MSG_INIT(0)
+);
 
-	FFF_RESET_HISTORY();
-
-	purge_all_events();
-}
-
-static void button_handler(uint32_t button_states, uint32_t has_changed)
-{
-	int err;
-	uint8_t button_number = 1;
-
-	if (has_changed & button_states & DK_BTN1_MSK) {
-		LOG_DBG("Button 1 pressed!");
-
-		err = zbus_chan_pub(&BUTTON_CHAN, &button_number, K_SECONDS(1));
-		if (err) {
-			LOG_ERR("zbus_chan_pub, error: %d", err);
-			SEND_FATAL_ERROR();
-			return;
-		}
-	}
-}
+/* Helper functions for sending messages */
 
 static void send_cloud_connected(void)
 {
@@ -129,51 +109,8 @@ static void send_cloud_connected(void)
 		.type = CLOUD_CONNECTED,
 	};
 
-	int err = zbus_chan_pub(&CLOUD_CHAN, &cloud_msg, K_SECONDS(1));
+	int err = zbus_chan_pub(&cloud_chan, &cloud_msg, K_SECONDS(1));
 
-	TEST_ASSERT_EQUAL(0, err);
-}
-
-static void send_location_search_done(void)
-{
-	enum location_msg_type msg = LOCATION_SEARCH_DONE;
-
-	int err = zbus_chan_pub(&LOCATION_CHAN, &msg, K_SECONDS(1));
-
-	TEST_ASSERT_EQUAL(0, err);
-}
-
-static void send_fota_msg(enum fota_msg_type msg)
-{
-	int err;
-
-	err = zbus_chan_pub(&FOTA_CHAN, &msg, K_SECONDS(1));
-	TEST_ASSERT_EQUAL(0, err);
-
-	k_sleep(K_MSEC(100));
-}
-
-static void twelve_hour_interval_set(void)
-{
-	int err;
-	const struct cloud_msg msg = {
-		.type = CLOUD_SHADOW_RESPONSE,
-		/* JSON equivalent string: "{"config":{"update_interval": 43200 }}" */
-		.response.buffer = {
-		0xA1,  /* Map of 1 key-value pair */
-		0x66,  /* Text string of length 6 */
-		0x63, 0x6F, 0x6E, 0x66, 0x69, 0x67,  /* 'c', 'o', 'n', 'f', 'i', 'g' => "config" */
-		0xA1,  /* Nested map with 1 key-value pair */
-		0x6F,  /* Text string of length 15 */
-		0x75, 0x70, 0x64, 0x61, 0x74, 0x65, /* 'u', 'p', 'd', 'a', 't', 'e' => "update" */
-		0x5F, 0x69, 0x6E, 0x74, 0x65, 0x72, /* '_', 'i', 'n', 't', 'e', 'r' => "_inter" */
-		0x76, 0x61, 0x6C, /* 'v', 'a', 'l' => "val" */
-		0x19, 0xA8, 0xC0  /* Unsigned integer (uint16) with value 43200 */
-		},
-		.response.buffer_data_len = 28,
-	};
-
-	err = zbus_chan_pub(&CLOUD_CHAN, &msg, K_SECONDS(1));
 	TEST_ASSERT_EQUAL(0, err);
 }
 
@@ -183,7 +120,7 @@ static void send_cloud_disconnected(void)
 		.type = CLOUD_DISCONNECTED,
 	};
 
-	int err = zbus_chan_pub(&CLOUD_CHAN, &cloud_msg, K_SECONDS(1));
+	int err = zbus_chan_pub(&cloud_chan, &cloud_msg, K_SECONDS(1));
 
 	TEST_ASSERT_EQUAL(0, err);
 }
@@ -194,175 +131,376 @@ static void send_network_disconnected(void)
 		.type = NETWORK_DISCONNECTED,
 	};
 
-	int err = zbus_chan_pub(&NETWORK_CHAN, &network_msg, K_SECONDS(1));
+	int err = zbus_chan_pub(&network_chan, &network_msg, K_SECONDS(1));
 
 	TEST_ASSERT_EQUAL(0, err);
 }
 
-void test_init_to_triggering_state(void)
+static void send_location_search_done(void)
 {
-	/* Transition the module into STATE_TRIGGERING */
-	send_cloud_connected();
+	struct location_msg msg = {
+		.type = LOCATION_SEARCH_DONE,
+	};
 
-	/* There's an initial transition to STATE_SAMPLE_DATA, where the entry function
-	 * sends a location search trigger.
+	int err = zbus_chan_pub(&location_chan, &msg, K_SECONDS(1));
+
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void send_location_ready(void)
+{
+	struct location_msg msg = {
+		.type = LOCATION_MODULE_READY,
+	};
+
+	int err = zbus_chan_pub(&location_chan, &msg, K_SECONDS(1));
+
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void send_power_ready(void)
+{
+	struct power_msg msg = {
+		.type = POWER_MODULE_READY,
+	};
+
+	int err = zbus_chan_pub(&power_chan, &msg, K_SECONDS(1));
+
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void send_button_press_short(void)
+{
+	struct button_msg button_msg = {
+		.type = BUTTON_PRESS_SHORT,
+		.button_number = 1
+	};
+
+	int err = zbus_chan_pub(&button_chan, &button_msg, K_SECONDS(1));
+
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void send_button_press_long(void)
+{
+	struct button_msg button_msg = {
+		.type = BUTTON_PRESS_LONG,
+		.button_number = 1
+	};
+
+	int err = zbus_chan_pub(&button_chan, &button_msg, K_SECONDS(1));
+
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void send_storage_threshold_reached(void)
+{
+	struct storage_msg storage_msg = {
+		.type = STORAGE_THRESHOLD_REACHED,
+	};
+	int err = zbus_chan_pub(&storage_chan, &storage_msg, K_SECONDS(1));
+
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void send_storage_batch_close(void)
+{
+	struct storage_msg storage_msg = {
+		.type = STORAGE_BATCH_CLOSE,
+	};
+	int err = zbus_chan_pub(&storage_chan, &storage_msg, K_SECONDS(1));
+
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void send_fota_msg(enum fota_msg_type msg)
+{
+	int err;
+
+	LOG_INF("Sending FOTA message: %d", msg);
+
+	err = zbus_chan_pub(&fota_chan, &msg, K_SECONDS(1));
+	TEST_ASSERT_EQUAL(0, err);
+
+	k_sleep(K_MSEC(100));
+}
+
+static void config_change_sampling_interval(uint32_t sampling_interval)
+{
+	int err;
+	struct cloud_msg msg = {
+		.type = CLOUD_SHADOW_RESPONSE_DELTA,
+	};
+	struct config_params config = {
+		.sample_interval = sampling_interval,
+	};
+	size_t encoded_len = 0;
+
+	err = encode_shadow_parameters_to_cbor(&config, 0, 0, msg.response.buffer,
+							 sizeof(msg.response.buffer), &encoded_len);
+	if (err != 0) {
+		TEST_FAIL_MESSAGE("Failed to encode CBOR parameters");
+	}
+
+	msg.response.buffer_data_len = encoded_len;
+
+	err = zbus_chan_pub(&cloud_chan, &msg, K_SECONDS(1));
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void config_change_cloud_update_interval(uint32_t update_interval)
+{
+	int err;
+	struct cloud_msg msg = {
+		.type = CLOUD_SHADOW_RESPONSE_DELTA,
+	};
+	struct config_params config = {
+		.update_interval = update_interval,
+	};
+	size_t encoded_len = 0;
+
+	err = encode_shadow_parameters_to_cbor(&config, 0, 0, msg.response.buffer,
+							 sizeof(msg.response.buffer), &encoded_len);
+	if (err != 0) {
+		TEST_FAIL_MESSAGE("Failed to encode CBOR parameters");
+	}
+
+	msg.response.buffer_data_len = encoded_len;
+
+	err = zbus_chan_pub(&cloud_chan, &msg, K_SECONDS(1));
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+static void config_change_all(uint32_t update_interval, uint32_t sample_interval,
+			      uint32_t storage_threshold)
+{
+	int err;
+	struct cloud_msg msg = {
+		.type = CLOUD_SHADOW_RESPONSE_DELTA,
+	};
+	struct config_params config = {
+		.update_interval = update_interval,
+		.sample_interval = sample_interval,
+		.storage_threshold = storage_threshold,
+		.storage_threshold_valid = true,
+	};
+	size_t encoded_len = 0;
+
+	err = encode_shadow_parameters_to_cbor(&config, 0, 0, msg.response.buffer,
+					       sizeof(msg.response.buffer), &encoded_len);
+	if (err != 0) {
+		TEST_FAIL_MESSAGE("Failed to encode CBOR parameters");
+	}
+
+	msg.response.buffer_data_len = encoded_len;
+
+	err = zbus_chan_pub(&cloud_chan, &msg, K_SECONDS(1));
+	TEST_ASSERT_EQUAL(0, err);
+}
+
+/* Restart the cloud update timer by doing a immediate cloud update using a long button press */
+static void restart_cloud_timer(void)
+{
+	send_button_press_long();
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+	send_storage_batch_close();
+	expect_storage_event(STORAGE_BATCH_CLOSE);
+}
+
+/* Restart the sampling timer by doing a immediate sample using a short button press */
+static void restart_sample_timer(void)
+{
+	send_button_press_short();
+	expect_location_event(LOCATION_SEARCH_TRIGGER);
+
+	send_location_search_done();
+	expect_location_event(LOCATION_SEARCH_DONE);
+	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
+}
+
+/* "Disable" the sampling timer by setting a very long sample interval through the shadow */
+static void disable_sample_timer(void)
+{
+	config_change_sampling_interval(99999);
+	expect_cloud_event(CLOUD_SHADOW_RESPONSE_DELTA);
+	expect_cloud_event(CLOUD_SHADOW_UPDATE_REPORTED_CONFIG);
+}
+
+/* Connect to cloud and complete the initial data dispatch cycle.
+ * STATE_CONNECTED_SENDING is the initial child state of STATE_CONNECTED,
+ * so connecting always triggers an immediate data dispatch via cloud_send_now().
+ */
+static void connect_to_cloud(void)
+{
+	send_cloud_connected();
+	expect_cloud_event(CLOUD_CONNECTED);
+
+	/* Expect events from connected_sending_entry -> cloud_send_now() */
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+	/* Complete the send cycle to transition to STATE_CONNECTED_WAITING */
+	send_storage_batch_close();
+	expect_storage_event(STORAGE_BATCH_CLOSE);
+}
+
+void setUp(void)
+{
+	RESET_FAKE(dk_buttons_init);
+	RESET_FAKE(task_wdt_feed);
+	RESET_FAKE(task_wdt_add);
+	RESET_FAKE(sys_reboot);
+
+	/* Send ready messages for all relevant modules */
+	send_location_ready();
+	send_power_ready();
+	send_fota_msg(FOTA_MODULE_READY);
+
+	/* Ensure clean disconnected state */
+	send_cloud_disconnected();
+	k_sleep(K_MSEC(500));
+
+	/* Trigger a button press to "burn" the current sampling cycle and reset state.
+	 * This bypasses the "too soon to sample" protection and ensures each test
+	 * starts with a known, clean state.
 	 */
+	send_button_press_short();
+	send_location_search_done();
+	/* Wait for sampling to complete and return to waiting state */
+	k_sleep(K_MSEC(100));
+
+	FFF_RESET_HISTORY();
+
+	/* Clear any stale events from cleanup */
+	purge_all_events();
+}
+
+/* Test functions */
+
+void test_init_first_connection(void)
+{
+	/* Connect to cloud */
+	send_cloud_connected();
+	expect_cloud_event(CLOUD_CONNECTED);
+
+	/* First connection should trigger fota poll and get shadow desired */
+	expect_cloud_event(CLOUD_SHADOW_UPDATE_REPORTED_DEVICE);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DESIRED);
+
+	/* STATE_CONNECTED_SENDING dispatches stored data on connection */
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+}
+
+void test_short_button_press_connected(void)
+{
+	connect_to_cloud();
+
+	/* Short button press should trigger sampling immediately */
+	send_button_press_short();
 	expect_location_event(LOCATION_SEARCH_TRIGGER);
 
 	/* Complete location search */
 	send_location_search_done();
 	expect_location_event(LOCATION_SEARCH_DONE);
-
-	/* FOTA and other sensors are now polled */
-	expect_fota_event(FOTA_POLL_REQUEST);
-	expect_network_event(NETWORK_QUALITY_SAMPLE_REQUEST);
 	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
-
-	/* Cleanup */
-	send_cloud_disconnected();
-	expect_no_events(7200);
 }
 
-void test_button_press_on_connected(void)
+void test_long_button_press_connected(void)
 {
-	/* Transition to STATE_SAMPLE_DATA */
-	send_cloud_connected();
+	connect_to_cloud();
+
+	/* Long button press should trigger sending start and cloud poll */
+	send_button_press_long();
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+}
+
+void test_threshold_reached_connected(void)
+{
+	connect_to_cloud();
+
+	/* Threshold reached should trigger sending start and cloud poll */
+	send_storage_threshold_reached();
+	expect_storage_event(STORAGE_THRESHOLD_REACHED);
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+}
+
+void test_short_button_press_disconnected(void)
+{
+	/* Short button press should trigger sampling immediately */
+	send_button_press_short();
 	expect_location_event(LOCATION_SEARCH_TRIGGER);
 
-	/* Transistion to STATE_WAIT_FOR_TRIGGER */
+	/* Complete location search */
 	send_location_search_done();
 	expect_location_event(LOCATION_SEARCH_DONE);
-	expect_fota_event(FOTA_POLL_REQUEST);
-	expect_network_event(NETWORK_QUALITY_SAMPLE_REQUEST);
 	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
-
-	/* Transition back to STATE_SAMPLE_DATA */
-	button_handler(DK_BTN1_MSK, DK_BTN1_MSK);
-	expect_location_event(LOCATION_SEARCH_TRIGGER);
-
-	/* Cleanup */
-	send_cloud_disconnected();
-	purge_all_events();
-
-	expect_no_events(7200);
 }
 
-void test_button_press_on_disconnected(void)
+void test_long_button_press_disconnected(void)
 {
-	/* Given */
-	send_cloud_disconnected();
-
-	/* When */
-	button_handler(DK_BTN1_MSK, DK_BTN1_MSK);
-	k_sleep(K_SECONDS(5));
-
-	/* Then */
-	expect_no_events(7200);
+	/* Long button press when disconnected should be ignored */
+	send_button_press_long();
+	expect_no_events(500);
 }
 
-void test_trigger_interval_change_in_connected(void)
+void test_threshold_reached_disconnected(void)
 {
-	/* Transition to STATE_SAMPLE_DATA */
-	send_cloud_connected();
-	expect_location_event(LOCATION_SEARCH_TRIGGER);
-
-	/* As response to the shadow poll, the interval is set to 12 hours. */
-	twelve_hour_interval_set();
-
-	/* Transition to STATE_TRIGGER_WAIT where shadow is polled. */
-	send_location_search_done();
-	expect_location_event(LOCATION_SEARCH_DONE);
-	expect_fota_event(FOTA_POLL_REQUEST);
-	expect_network_event(NETWORK_QUALITY_SAMPLE_REQUEST);
-	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
-
-	/* Wait for the interval to alomost expire and ensure no events are triggered in
-	 * that time. Repeat this 10 times.
-	 */
-	for (int i = 0; i < 10; i++) {
-		int elapsed_time;
-
-		elapsed_time = wait_for_location_event(LOCATION_SEARCH_TRIGGER,
-						       HOUR_IN_SECONDS * 12);
-		TEST_ASSERT_INT_WITHIN(1, HOUR_IN_SECONDS * 12, elapsed_time);
-
-		send_location_search_done();
-		expect_location_event(LOCATION_SEARCH_DONE);
-		expect_fota_event(FOTA_POLL_REQUEST);
-		expect_network_event(NETWORK_QUALITY_SAMPLE_REQUEST);
-		expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
-	}
-
-	/* Cleanup */
-	send_cloud_disconnected();
-	expect_no_events(WEEK_IN_SECONDS);
-}
-
-void test_trigger_disconnect_and_connect_when_triggering(void)
-{
-	bool first_trigger_after_connect = true;
-
-	/* Transition to STATE_SAMPLE_DATA */
-	send_cloud_connected();
-
-	/* As response to the shadow poll, the interval is set to 12 hours. */
-	twelve_hour_interval_set();
-
-	/* Wait for the interval to alomost expire and ensure no events are triggered in
-	 * that time. Repeat this 10 times. Every second iteration, disconnect and connect.
-	 */
-	for (int i = 0; i < 10; i++) {
-		int elapsed_time;
-		uint32_t timeout = first_trigger_after_connect ? 1 : HOUR_IN_SECONDS * 12;
-
-		elapsed_time = wait_for_location_event(LOCATION_SEARCH_TRIGGER,
-						       HOUR_IN_SECONDS * 12);
-		TEST_ASSERT_INT_WITHIN(1, timeout, elapsed_time);
-
-		send_location_search_done();
-		expect_location_event(LOCATION_SEARCH_DONE);
-		expect_fota_event(FOTA_POLL_REQUEST);
-		expect_network_event(NETWORK_QUALITY_SAMPLE_REQUEST);
-		expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
-
-		first_trigger_after_connect = false;
-
-		/* Disconnect and connect every second iteration */
-		if (i % 2 == 0) {
-			send_cloud_disconnected();
-			expect_no_events(7200);
-			send_cloud_connected();
-
-			first_trigger_after_connect = true;
-		}
-	}
-
-	/* Cleanup */
-	send_cloud_disconnected();
-	expect_no_events(WEEK_IN_SECONDS);
+	/* Threshold reached when disconnected should be ignored */
+	send_storage_threshold_reached();
+	expect_storage_event(STORAGE_THRESHOLD_REACHED);
+	expect_no_events(500);
 }
 
 void test_fota_downloading(void)
 {
+	connect_to_cloud();
+
 	/* Transition to STATE_FOTA_DOWNLOADING */
 	send_fota_msg(FOTA_DOWNLOADING_UPDATE);
 	expect_fota_event(FOTA_DOWNLOADING_UPDATE);
 
 	/* A cloud ready message and button trigger should now cause no action */
 	send_cloud_connected();
+	expect_cloud_event(CLOUD_CONNECTED);
 	expect_no_events(7200);
-	button_handler(DK_BTN1_MSK, DK_BTN1_MSK);
+	send_button_press_short();
 	expect_no_events(7200);
 
 	/* Cleanup */
 	send_fota_msg(FOTA_DOWNLOAD_CANCELED);
 	expect_fota_event(FOTA_DOWNLOAD_CANCELED);
 
-	expect_no_events(7200);
+	/* Resuming to STATE_CONNECTED enters STATE_CONNECTED_SENDING first */
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+	/* Complete send cycle to transition to STATE_CONNECTED_WAITING */
+	send_storage_batch_close();
+	expect_storage_event(STORAGE_BATCH_CLOSE);
+
+	/* Then sampling resumes */
+	expect_location_event(LOCATION_SEARCH_TRIGGER);
+	send_location_search_done();
+	expect_location_event(LOCATION_SEARCH_DONE);
+	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
 }
 
 void test_fota_waiting_for_network_disconnect(void)
 {
+	connect_to_cloud();
+
 	/* Transition to STATE_FOTA_WAITING_FOR_NETWORK_DISCONNECT */
 	send_fota_msg(FOTA_DOWNLOADING_UPDATE);
 	expect_fota_event(FOTA_DOWNLOADING_UPDATE);
@@ -377,6 +515,11 @@ void test_fota_waiting_for_network_disconnect(void)
 	/* Send a NETWORK_DISCONNECTED event to trigger transition to STATE_FOTA_REBOOTING */
 	send_network_disconnected();
 	expect_network_event(NETWORK_DISCONNECTED);
+	send_cloud_disconnected();
+	expect_cloud_event(CLOUD_DISCONNECTED);
+
+	/* Verify that the module sends STORAGE_CLEAR before fota reboot */
+	expect_storage_event(STORAGE_CLEAR);
 
 	/* Give the system time to reboot */
 	k_sleep(K_SECONDS(10));
@@ -386,12 +529,12 @@ void test_fota_waiting_for_network_disconnect(void)
 	/* Cleanup */
 	send_fota_msg(FOTA_DOWNLOAD_CANCELED);
 	expect_fota_event(FOTA_DOWNLOAD_CANCELED);
-
-	expect_no_events(7200);
 }
 
 void test_fota_waiting_for_network_disconnect_to_apply_image(void)
 {
+	connect_to_cloud();
+
 	/* Transition to STATE_FOTA_WAITING_FOR_NETWORK_DISCONNECT_TO_APPLY_IMAGE */
 	send_fota_msg(FOTA_DOWNLOADING_UPDATE);
 	expect_fota_event(FOTA_DOWNLOADING_UPDATE);
@@ -414,6 +557,9 @@ void test_fota_waiting_for_network_disconnect_to_apply_image(void)
 	send_fota_msg(FOTA_SUCCESS_REBOOT_NEEDED);
 	expect_fota_event(FOTA_SUCCESS_REBOOT_NEEDED);
 
+	/* Verify that the module sends STORAGE_CLEAR before fota reboot */
+	expect_storage_event(STORAGE_CLEAR);
+
 	/* Give the system time to reboot */
 	k_sleep(K_SECONDS(10));
 
@@ -422,9 +568,167 @@ void test_fota_waiting_for_network_disconnect_to_apply_image(void)
 	/* Cleanup */
 	send_fota_msg(FOTA_DOWNLOAD_CANCELED);
 	expect_fota_event(FOTA_DOWNLOAD_CANCELED);
-
-	expect_no_events(7200);
 }
+
+void test_sensor_timer_multiple_expiries(void)
+{
+	connect_to_cloud();
+
+	/* Dont want cloud timer to interfere */
+	restart_cloud_timer();
+	restart_sample_timer();
+
+	/* Wait for sample timer to trigger sampling */
+	k_sleep(K_SECONDS(CONFIG_APP_SAMPLING_INTERVAL_SECONDS));
+	expect_timer_event(TIMER_EXPIRED_SAMPLE_DATA);
+	expect_location_event(LOCATION_SEARCH_TRIGGER);
+
+	/* Complete location search */
+	send_location_search_done();
+	expect_location_event(LOCATION_SEARCH_DONE);
+	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
+
+	/* Wait for next sample timer */
+	k_sleep(K_SECONDS(CONFIG_APP_SAMPLING_INTERVAL_SECONDS));
+	expect_timer_event(TIMER_EXPIRED_SAMPLE_DATA);
+	expect_location_event(LOCATION_SEARCH_TRIGGER);
+
+	/* Complete location search */
+	send_location_search_done();
+	expect_location_event(LOCATION_SEARCH_DONE);
+	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
+}
+
+void test_cloud_timer_multiple_expiries(void)
+{
+	connect_to_cloud();
+
+	disable_sample_timer();
+	expect_timer_event(TIMER_CONFIG_CHANGED);
+
+	restart_cloud_timer();
+
+	for (int i = 0; i < 5; i++) {
+		/* Wait for cloud timer to trigger */
+		k_sleep(K_SECONDS(CONFIG_APP_CLOUD_UPDATE_INTERVAL_SECONDS));
+		expect_timer_event(TIMER_EXPIRED_CLOUD);
+		expect_storage_event(STORAGE_BATCH_REQUEST);
+		expect_fota_event(FOTA_POLL_REQUEST);
+		expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+		/* Close batch to signal send completion */
+		send_storage_batch_close();
+		expect_storage_event(STORAGE_BATCH_CLOSE);
+	}
+}
+
+void test_sampling_during_cloud_send(void)
+{
+	connect_to_cloud();
+
+	/* Trigger cloud send */
+	send_button_press_long();
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+	send_button_press_short();
+	expect_location_event(LOCATION_SEARCH_TRIGGER);
+	/* Complete location search */
+	send_location_search_done();
+	expect_location_event(LOCATION_SEARCH_DONE);
+	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
+
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+	/* Close batch to signal send completion */
+	send_storage_batch_close();
+	expect_storage_event(STORAGE_BATCH_CLOSE);
+}
+
+void test_config_change(void)
+{
+	connect_to_cloud();
+
+	/* Restart timers to know the exact timing for the next triggers */
+	restart_cloud_timer();
+	restart_sample_timer();
+
+	/* Change sample interval and verify that the new interval is respected */
+	config_change_sampling_interval(300);
+	expect_cloud_event(CLOUD_SHADOW_RESPONSE_DELTA);
+	expect_cloud_event(CLOUD_SHADOW_UPDATE_REPORTED_CONFIG);
+	expect_timer_event(TIMER_CONFIG_CHANGED);
+
+	k_sleep(K_SECONDS(300));
+	expect_timer_event(TIMER_EXPIRED_SAMPLE_DATA);
+	expect_location_event(LOCATION_SEARCH_TRIGGER);
+
+	/* Complete location search */
+	send_location_search_done();
+	expect_location_event(LOCATION_SEARCH_DONE);
+	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
+
+	/* Disable sample timer to avoid interference */
+	disable_sample_timer();
+	expect_timer_event(TIMER_CONFIG_CHANGED);
+
+	/* Restart cloud timer to know the exact timing for the next triggers */
+	restart_cloud_timer();
+
+	/* Change cloud update interval and verify that the new interval is respected */
+	config_change_cloud_update_interval(1000);
+	expect_cloud_event(CLOUD_SHADOW_RESPONSE_DELTA);
+	expect_cloud_event(CLOUD_SHADOW_UPDATE_REPORTED_CONFIG);
+	expect_timer_event(TIMER_CONFIG_CHANGED);
+
+	k_sleep(K_SECONDS(1000));
+	expect_timer_event(TIMER_EXPIRED_CLOUD);
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+	/* Close batch to signal send completion */
+	send_storage_batch_close();
+	expect_storage_event(STORAGE_BATCH_CLOSE);
+
+	/* Close this batch too */
+	send_storage_batch_close();
+	expect_storage_event(STORAGE_BATCH_CLOSE);
+
+	/* Restart timers to know the exact timing for the next triggers */
+	restart_cloud_timer();
+	restart_sample_timer();
+
+	/* Change all parameters at once and verify that all changes are respected */
+	config_change_all(500, 300, 3);
+	expect_storage_event(STORAGE_SET_THRESHOLD);
+	expect_cloud_event(CLOUD_SHADOW_RESPONSE_DELTA);
+	expect_cloud_event(CLOUD_SHADOW_UPDATE_REPORTED_CONFIG);
+	expect_timer_event(TIMER_CONFIG_CHANGED);
+
+	k_sleep(K_SECONDS(300));
+	expect_timer_event(TIMER_EXPIRED_SAMPLE_DATA);
+	expect_location_event(LOCATION_SEARCH_TRIGGER);
+
+	/* Complete location search */
+	send_location_search_done();
+	expect_location_event(LOCATION_SEARCH_DONE);
+	expect_power_event(POWER_BATTERY_PERCENTAGE_SAMPLE_REQUEST);
+
+	k_sleep(K_SECONDS(200));
+	expect_timer_event(TIMER_EXPIRED_CLOUD);
+	expect_storage_event(STORAGE_BATCH_REQUEST);
+	expect_fota_event(FOTA_POLL_REQUEST);
+	expect_cloud_event(CLOUD_SHADOW_GET_DELTA);
+
+	/* Close batch to signal send completion */
+	send_storage_batch_close();
+	expect_storage_event(STORAGE_BATCH_CLOSE);
+}
+
 
 /* This is required to be added to each test. That is because unity's
  * main may return nonzero, while zephyr's main currently must

@@ -22,7 +22,7 @@ extern "C" {
 
 /* Channels provided by this module */
 ZBUS_CHAN_DECLARE(
-	LED_CHAN
+	led_chan
 );
 
 enum led_msg_type {
@@ -45,7 +45,7 @@ struct led_msg {
 	int repetitions;
 };
 
-#define MSG_TO_LED_MSG(_msg) ((const struct led_msg *)_msg)
+#define MSG_TO_LED_MSG(_msg) (*(const struct led_msg *)_msg)
 
 #ifdef __cplusplus
 }

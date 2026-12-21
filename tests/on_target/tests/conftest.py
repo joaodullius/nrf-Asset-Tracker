@@ -23,25 +23,16 @@ UART_ID = os.getenv('UART_ID', SEGGER)
 DEVICE_UUID = os.getenv('UUID')
 NRFCLOUD_API_KEY = os.getenv('NRFCLOUD_API_KEY')
 DUT_DEVICE_TYPE = os.getenv('DUT_DEVICE_TYPE')
-if DUT_DEVICE_TYPE == "ppk_thingy91x":
-    DUT_DEVICE_TYPE = "thingy91x"
-
 
 def get_uarts():
     base_path = "/dev/serial/by-id"
     try:
         serial_paths = [os.path.join(base_path, entry) for entry in os.listdir(base_path)]
     except (FileNotFoundError, PermissionError) as e:
-        logger.error(e)
-        return False
-
-    uarts = []
-
-    for path in sorted(serial_paths):
-        if UART_ID in path:
-            uarts.append(path)
-        else:
-            continue
+        raise RuntimeError("Failed to list serial devices") from e
+    if not UART_ID:
+        raise RuntimeError("UART_ID not set")
+    uarts = [x for x in sorted(serial_paths) if UART_ID in x]
     return uarts
 
 def scan_log_for_assertions(log):
@@ -141,6 +132,22 @@ def hex_file():
     pytest.fail("No matching firmware .hex file found in the artifacts directory")
 
 @pytest.fixture(scope="session")
+def debug_hex_file():
+    # Skip if not thingy91x since debug build is only available for thingy91x
+    if DUT_DEVICE_TYPE != 'thingy91x':
+        pytest.skip("Debug build is only available for thingy91x")
+
+    # Search for the debug firmware hex file in the artifacts folder
+    artifacts_dir = "artifacts/"
+    hex_pattern = f"asset-tracker-template-{r'[0-9a-z\.]+'}-debug-{DUT_DEVICE_TYPE}-nrf91.hex"
+
+    for file in os.listdir(artifacts_dir):
+        if re.match(hex_pattern, file):
+            return os.path.join(artifacts_dir, file)
+
+    pytest.fail("No matching debug firmware .hex file found in the artifacts directory")
+
+@pytest.fixture(scope="session")
 def bin_file():
     # Search for the firmware bin file in the artifacts folder
     artifacts_dir = "artifacts"
@@ -151,3 +158,83 @@ def bin_file():
             return os.path.join(artifacts_dir, file)
 
     pytest.fail("No matching firmware .bin file found in the artifacts directory")
+
+@pytest.fixture(scope="session")
+def hex_file_patched():
+    # Skip if not thingy91x since patched build is only available for thingy91x
+    if DUT_DEVICE_TYPE != 'thingy91x':
+        pytest.skip("Patched build is only available for thingy91x")
+
+    # Search for the firmware hex file in the artifacts folder
+    artifacts_dir = "artifacts/"
+    hex_pattern = f"asset-tracker-template-{r"[0-9a-z\.]+"}-patched-{DUT_DEVICE_TYPE}-nrf91.hex"
+
+    for file in os.listdir(artifacts_dir):
+        if re.match(hex_pattern, file):
+            return os.path.join(artifacts_dir, file)
+
+    pytest.fail("No matching firmware .hex file found in the artifacts directory")
+
+@pytest.fixture(scope="session")
+def hex_file_mqtt():
+    # Skip if not thingy91x since MQTT build is only available for thingy91x
+    if DUT_DEVICE_TYPE != 'thingy91x':
+        pytest.skip("mqtt build is only available for thingy91x")
+
+    # Search for the firmware hex file in the artifacts folder
+    artifacts_dir = "artifacts/"
+    hex_pattern = f"asset-tracker-template-{r"[0-9a-z\.]+"}-mqtt-{DUT_DEVICE_TYPE}-nrf91.hex"
+
+    for file in os.listdir(artifacts_dir):
+        if re.match(hex_pattern, file):
+            return os.path.join(artifacts_dir, file)
+
+    pytest.fail("No matching firmware .hex file found in the artifacts directory")
+
+@pytest.fixture(scope="session")
+def hex_file_ext_gnss():
+    # Skip if not nrf9151dk since external GNSS build is only available for nrf9151dk
+    if DUT_DEVICE_TYPE != 'nrf9151dk':
+        pytest.skip("External GNSS build is only available for nrf9151dk")
+
+    # Search for the firmware hex file in the artifacts folder
+    artifacts_dir = "artifacts/"
+    hex_pattern = f"asset-tracker-template-{r'[0-9a-z\.]+'}-ext-gnss-{DUT_DEVICE_TYPE}-nrf91.hex"
+
+    for file in os.listdir(artifacts_dir):
+        if re.match(hex_pattern, file):
+            return os.path.join(artifacts_dir, file)
+
+    pytest.fail("No matching external GNSS firmware .hex file found in the artifacts directory")
+
+@pytest.fixture(scope="session")
+def hex_file_buffer_ram():
+    # Skip if not thingy91x since buffer RAM build is only available for thingy91x
+    if DUT_DEVICE_TYPE != 'thingy91x':
+        pytest.skip("Buffer RAM build is only available for thingy91x")
+
+    # Search for the firmware hex file in the artifacts folder
+    artifacts_dir = "artifacts/"
+    hex_pattern = f"asset-tracker-template-{r'[0-9a-z\.]+'}-buffer-ram-{DUT_DEVICE_TYPE}-nrf91.hex"
+
+    for file in os.listdir(artifacts_dir):
+        if re.match(hex_pattern, file):
+            return os.path.join(artifacts_dir, file)
+
+    pytest.fail("No matching buffer RAM firmware .hex file found in the artifacts directory")
+
+@pytest.fixture(scope="session")
+def hex_file_buffer_flash():
+    # Skip if not thingy91x since buffer flash build is only available for thingy91x
+    if DUT_DEVICE_TYPE != 'thingy91x':
+        pytest.skip("Buffer flash build is only available for thingy91x")
+
+    # Search for the firmware hex file in the artifacts folder
+    artifacts_dir = "artifacts/"
+    hex_pattern = f"asset-tracker-template-{r'[0-9a-z\.]+'}-buffer-flash-{DUT_DEVICE_TYPE}-nrf91.hex"
+
+    for file in os.listdir(artifacts_dir):
+        if re.match(hex_pattern, file):
+            return os.path.join(artifacts_dir, file)
+
+    pytest.fail("No matching buffer flash firmware .hex file found in the artifacts directory")

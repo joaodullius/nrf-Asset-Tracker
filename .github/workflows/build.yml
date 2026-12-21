@@ -3,7 +3,22 @@ name: Build
 on:
   workflow_dispatch:
     inputs:
-      build_debug:
+      memfault_fw_type:
+        description: Memfault Firmware Type
+        type: string
+        required: false
+        default: "att-dev"
+      build_type:
+        description: "Build scope: minimal (thingy91x only), release (all boards, no test builds), all (everything)"
+        type: choice
+        options:
+          - minimal
+          - release
+          - all
+        required: true
+        default: minimal
+      push_memory_badges:
+        description: Whether to parse thingy91x build log and push memory badges
         type: boolean
         required: false
         default: false
@@ -12,12 +27,16 @@ on:
       memfault_fw_type:
         type: string
         required: false
-        default: "asset-tracker-template-dev"
-      build_debug:
+        default: "att-dev"
+      nrfsdk_sha_update:
         type: boolean
         required: false
         default: false
-      nrfsdk_sha_update:
+      build_type:
+        type: string
+        required: false
+        default: minimal
+      push_memory_badges:
         type: boolean
         required: false
         default: false
@@ -28,6 +47,9 @@ on:
       version:
         description: The version of the firmware built on this run_id
         value: ${{ jobs.build.outputs.version }}
+      ncsupdate_pr:
+        description: Pull request id for west ncs pointer
+        value: ${{ jobs.build.outputs.ncsupdate_pr }}
 
   pull_request:
     paths-ignore:
@@ -41,12 +63,13 @@ on:
 jobs:
   build:
     runs-on: build_self_hosted
-    container: ghcr.io/zephyrproject-rtos/ci:v0.27.4
+    container: ghcr.io/zephyrproject-rtos/ci:v0.28.7
     env:
       CMAKE_PREFIX_PATH: /opt/toolchains
     outputs:
       run_id: ${{ github.run_id }}
       version: ${{ env.VERSION }}
+      ncsupdate_pr: ${{ steps.pr.outputs.pull-request-number }}
     permissions:
       contents: write
       pull-requests: write
@@ -77,9 +100,15 @@ jobs:
 
       - name: Install dependencies
         run: |
+          # The Matter IDL is part of requirements-build.txt, but it's not available
+          # in pypi so we need to install it from the source code
+          MATTER_IDL_PATH=modules/lib/matter/scripts/py_matter_idl
+          if [ -d $MATTER_IDL_PATH ]; then
+            pip install -e $MATTER_IDL_PATH
+          fi
           pip install -r nrf/scripts/requirements-build.txt
-          apt update
-          apt install -y --no-install-recommends gh
+          rm -rf artifacts
+          mkdir -p artifacts
 
       - name: Set VERSION environment variable
         shell: bash
@@ -90,6 +119,21 @@ jobs:
             echo "VERSION=${{ github.sha }}" >> $GITHUB_ENV
           fi
 
+      - name: Block release if app/VERSION does not match tag
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        working-directory: asset-tracker-template
+        shell: bash
+        run: |
+          EXPECTED_VERSION="${{ github.ref_name }}"
+          CURRENT_MAJOR=$(grep VERSION_MAJOR app/VERSION | awk '{print $3}')
+          CURRENT_MINOR=$(grep VERSION_MINOR app/VERSION | awk '{print $3}')
+          CURRENT_PATCH=$(grep PATCHLEVEL app/VERSION | awk '{print $3}')
+          VERSION_STR="v${CURRENT_MAJOR}.${CURRENT_MINOR}.${CURRENT_PATCH}"
+          if [ "$VERSION_STR" != "$EXPECTED_VERSION" ]; then
+            echo "ERROR: app/VERSION ($VERSION_STR) does not match release tag ($EXPECTED_VERSION)"
+            exit 1
+          fi
+
       - name: Update VERSION file for release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         working-directory: asset-tracker-template
@@ -97,133 +141,156 @@ jobs:
           python3 scripts/app_version.py ${GITHUB_REF_NAME} > app/VERSION
           cat app/VERSION
 
+      - name: Set build type
+        run: echo "build_type=${{ inputs.build_type || 'minimal' }}" >> $GITHUB_ENV
+
       - name: Set MEMFAULT_FW_TYPE and MEMFAULT_FW_VERSION_PREFIX
         shell: bash
         run: |
           if [[ -z "${{ inputs.memfault_fw_type }}" ]]; then
-            echo "MEMFAULT_FW_TYPE=asset-tracker-template-dev" >> $GITHUB_ENV
+            echo "MEMFAULT_FW_TYPE=att-dev" >> $GITHUB_ENV
           else
             echo "MEMFAULT_FW_TYPE=${{ inputs.memfault_fw_type }}" >> $GITHUB_ENV
           fi
 
-          if [[ "${{ startsWith(github.ref, 'refs/tags/') }}" == "true" ]]; then
-            echo "MEMFAULT_FW_VERSION_PREFIX=${{ github.ref_name }}" >> $GITHUB_ENV
-          else
-            echo "MEMFAULT_FW_VERSION_PREFIX=0.0.0-dev" >> $GITHUB_ENV
-          fi
-
       # Asset Tracker Template firmware build
       - name: Build thingy91x firmware
-        working-directory: asset-tracker-template/app
+        if: ${{ env.build_type == 'minimal' || env.build_type == 'release' || env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
+        with:
+          board: thingy91x/nrf9151/ns
+          short_board: thingy91x
+          version: ${{ env.VERSION }}
+          path: asset-tracker-template/app
+          push_memory_badges: ${{ inputs.push_memory_badges }}
+
+      - name: Generate Memory Reports and Visualizations
+        if: ${{ inputs.push_memory_badges }}
+        continue-on-error: true
+        working-directory: asset-tracker-template
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p artifacts
-          cp overlay-memfault.conf overlay-memfault-att.conf
-          echo "CONFIG_MEMFAULT_NCS_PROJECT_KEY=\"${{ secrets.MEMFAULT_PROJECT_KEY }}\"" >> overlay-memfault-att.conf
-          echo CONFIG_MEMFAULT_NCS_FW_TYPE=\"${{ env.MEMFAULT_FW_TYPE }}\" >> overlay-memfault-att.conf
-          echo CONFIG_MEMFAULT_NCS_FW_VERSION_AUTO=y >> overlay-memfault-att.conf
-          echo CONFIG_MEMFAULT_NCS_FW_VERSION_PREFIX=\"${{ env.MEMFAULT_FW_VERSION_PREFIX }}+\" >> overlay-memfault-att.conf
-          west build -b thingy91x/nrf9151/ns -d build -p --sysbuild -- -DEXTRA_CONF_FILE="overlay-memfault-att.conf" 2>&1 | tee artifacts/build_output_thingy91x.log
-          cp build/merged.hex artifacts/asset-tracker-template-${{ env.VERSION }}-thingy91x-nrf91.hex
-          cp build/app/zephyr/.config artifacts/asset-tracker-template-${{ env.VERSION }}-thingy91x-nrf91.config
-          cp build/app/zephyr/zephyr.signed.bin artifacts/asset-tracker-template-${{ env.VERSION }}-thingy91x-nrf91-update-signed.bin
-          cp build/app/zephyr/zephyr.signed.hex artifacts/asset-tracker-template-${{ env.VERSION }}-thingy91x-nrf91-update-signed.hex
-          cp build/app/zephyr/zephyr.elf artifacts/asset-tracker-template-${{ env.VERSION }}-thingy91x-nrf91.elf
-          cp build/dfu_application.zip artifacts/asset-tracker-template-${{ env.VERSION }}-thingy91x-nrf91-dfu.zip
-          cd build
-          ninja partition_manager_report
-          ninja partition_manager_report > ../artifacts/pmr-thingy91x-nrf91-default-${{ env.VERSION }}.txt
-          sed -i '1d' ../artifacts/pmr-thingy91x-nrf91-default-${{ env.VERSION }}.txt
+          # Install required packages
+          pip install pandas plotly --break-system-packages
+
+          # Generate sunburst charts first
+          python3 scripts/sunburst_from_mem_report.py ../artifacts/rom_report_thingy91x.json
+          python3 scripts/sunburst_from_mem_report.py ../artifacts/ram_report_thingy91x.json
+
+          # Generate badges, history plots, and push everything to gh-pages
+          ./tests/on_target/scripts/update_memory_badges.sh \
+              ../artifacts/build_output_thingy91x.log \
+              ../artifacts/rom_report_thingy91x.html \
+              ../artifacts/ram_report_thingy91x.html
 
       - name: Build nrf9151dk firmware
-        if: ${{ github.event_name != 'pull_request' }}
-        working-directory: asset-tracker-template/app
-        run: |
-          mkdir -p artifacts
-          cp overlay-memfault.conf overlay-memfault-att.conf
-          echo "CONFIG_MEMFAULT_NCS_PROJECT_KEY=\"${{ secrets.MEMFAULT_PROJECT_KEY }}\"" >> overlay-memfault-att.conf
-          echo CONFIG_MEMFAULT_NCS_FW_TYPE=\"${{ env.MEMFAULT_FW_TYPE }}\" >> overlay-memfault-att.conf
-          echo CONFIG_MEMFAULT_NCS_FW_VERSION_AUTO=y >> overlay-memfault-att.conf
-          echo CONFIG_MEMFAULT_NCS_FW_VERSION_PREFIX=\"${{ env.MEMFAULT_FW_VERSION_PREFIX }}+\" >> overlay-memfault-att.conf
-          west build -b nrf9151dk/nrf9151/ns -d build -p --sysbuild -- -DEXTRA_CONF_FILE="overlay-memfault-att.conf"
-          cp build/merged.hex artifacts/asset-tracker-template-${{ env.VERSION }}-nrf9151dk-nrf91.hex
-          cp build/app/zephyr/.config artifacts/asset-tracker-template-${{ env.VERSION }}-nrf9151dk-nrf91.config
-          cp build/app/zephyr/zephyr.signed.bin artifacts/asset-tracker-template-${{ env.VERSION }}-nrf9151dk-nrf91-update-signed.bin
-          cp build/app/zephyr/zephyr.signed.hex artifacts/asset-tracker-template-${{ env.VERSION }}-nrf9151dk-nrf91-update-signed.hex
-          cp build/app/zephyr/zephyr.elf artifacts/asset-tracker-template-${{ env.VERSION }}-nrf9151dk-nrf91.elf
-          cp build/dfu_application.zip artifacts/asset-tracker-template-${{ env.VERSION }}-nrf9151dk-nrf91-dfu.zip
-          cd build
-          ninja partition_manager_report
-          ninja partition_manager_report > ../artifacts/pmr-nrf9151dk-nrf91-default-${{ env.VERSION }}.txt
-          sed -i '1d' ../artifacts/pmr-nrf9151dk-nrf91-default-${{ env.VERSION }}.txt
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        id: artifact-upload-att
+        if: ${{ env.build_type == 'minimal' || env.build_type == 'release' || env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
         with:
-          name: firmware-att
-          if-no-files-found: error
-          path: |
-            asset-tracker-template/app/artifacts/*
+          board: nrf9151dk/nrf9151/ns
+          short_board: nrf9151dk
+          version: ${{ env.VERSION }}
+          path: asset-tracker-template/app
 
       # Asset Tracker Template debug firmware build
       - name: Build thingy91x debug firmware
-        if: ${{ inputs.build_debug }}
-        working-directory: asset-tracker-template/app
-        run: |
-          cp overlay-memfault.conf overlay-memfault-debug.conf
-          echo "CONFIG_MEMFAULT_NCS_PROJECT_KEY=\"${{ secrets.MEMFAULT_PROJECT_KEY }}\"" >> overlay-memfault-debug.conf
-          echo CONFIG_MEMFAULT_NCS_FW_TYPE=\"${{ env.MEMFAULT_FW_TYPE }}\" >> overlay-memfault-debug.conf
-          echo CONFIG_MEMFAULT_NCS_FW_VERSION_AUTO=y >> overlay-memfault-debug.conf
-          echo CONFIG_MEMFAULT_NCS_FW_VERSION_PREFIX=\"${{ env.MEMFAULT_FW_VERSION_PREFIX }}-debug+\" >> overlay-memfault-debug.conf
-          west build -p -b thingy91x/nrf9151/ns -p --sysbuild -- -DEXTRA_CONF_FILE="overlay-memfault-debug.conf;overlay-etb.conf"
-
-      - name: Rename debug artifacts
-        if: ${{ inputs.build_debug }}
-        working-directory: asset-tracker-template/app/build
-        run: |
-          cp merged.hex asset-tracker-template-${{ env.VERSION }}-debug-thingy91x-nrf91.hex
-          cp app/zephyr/.config asset-tracker-template-${{ env.VERSION }}-debug-thingy91x-nrf91.config
-          cp app/zephyr/zephyr.signed.bin asset-tracker-template-${{ env.VERSION }}-debug-thingy91x-nrf91-update-signed.bin
-          cp app/zephyr/zephyr.signed.hex asset-tracker-template-${{ env.VERSION }}-debug-thingy91x-nrf91-update-signed.hex
-          cp app/zephyr/zephyr.elf asset-tracker-template-${{ env.VERSION }}-debug-thingy91x-nrf91.elf
-          cp dfu_application.zip asset-tracker-template-${{ env.VERSION }}-debug-thingy91x-nrf91-dfu.zip
-
-      - name: Create partition manager report for nRF91 debug firmware
-        if: ${{ inputs.build_debug }}
-        working-directory: asset-tracker-template/app/build
-        run: |
-          ninja partition_manager_report
-          ninja partition_manager_report > pmr-nrf91-debug-${{ env.VERSION }}.txt
-          sed -i '1d' pmr-nrf91-debug-${{ env.VERSION }}.txt
-
-      - name: Upload debug artifact
-        if: ${{ inputs.build_debug }}
-        uses: actions/upload-artifact@v4
-        id: artifact-upload-att-debug
+        if: ${{ env.build_type == 'release' || env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
         with:
-          name: firmware-att-debug
-          if-no-files-found: error
-          path: |
-            asset-tracker-template/app/build/asset-tracker-template-*.*
-            asset-tracker-template/app/build/pmr-nrf91-*.txt
+          memfault_project_key: ${{ secrets.MEMFAULT_PROJECT_KEY }}
+          memfault_fw_type: ${{ env.MEMFAULT_FW_TYPE }}
+          memfault_fw_version_prefix: ${{ env.MEMFAULT_FW_VERSION_PREFIX }}
+          board: thingy91x/nrf9151/ns
+          short_board: thingy91x
+          version: ${{ env.VERSION }}-debug
+          path: asset-tracker-template/app
+          debug: true
+
+      # Asset Tracker Template firmware build with MQTT cloud module for Thingy91x
+      - name: Build thingy91x firmware with MQTT cloud module
+        if: ${{ env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
+        with:
+          board: thingy91x/nrf9151/ns
+          short_board: thingy91x
+          version: ${{ env.VERSION }}-mqtt
+          path: asset-tracker-template/app
+          mqtt: true
+
+      - name: Build thingy91x firmware with buffered mode flash backend
+        if: ${{ env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
+        with:
+          board: thingy91x/nrf9151/ns
+          short_board: thingy91x
+          version: ${{ env.VERSION }}-buffer-flash
+          path: asset-tracker-template/app
+          buffer_flash: true
+
+      - name: Build thingy91x firmware with buffered mode RAM backend
+        if: ${{ env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
+        with:
+          board: thingy91x/nrf9151/ns
+          short_board: thingy91x
+          version: ${{ env.VERSION }}-buffer-ram
+          path: asset-tracker-template/app
+          buffer_ram: true
+
+      - name: Build thingy91x with modem trace on uart
+        if: ${{ env.build_type == 'release' || env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
+        with:
+          board: thingy91x/nrf9151/ns
+          short_board: thingy91x
+          modem_trace: true
+          version: ${{ env.VERSION }}-mtrace
+          path: asset-tracker-template/app
+
+      - name: Build nrf9151dk with modem trace on uart
+        if: ${{ env.build_type == 'release' || env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
+        with:
+          board: nrf9151dk/nrf9151/ns
+          short_board: nrf9151dk
+          modem_trace: true
+          version: ${{ env.VERSION }}-mtrace
+          path: asset-tracker-template/app
+
+      - name: Build nrf9151dk with external GNSS antenna
+        if: ${{ env.build_type == 'release' || env.build_type == 'all' }}
+        uses: ./asset-tracker-template/.github/actions/build-step
+        with:
+          board: nrf9151dk/nrf9151/ns
+          short_board: nrf9151dk
+          external_gnss: true
+          version: ${{ env.VERSION }}-ext-gnss
+          path: asset-tracker-template/app
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-artifacts-att
+          path: artifacts/*
 
       - name: Print run-id and fw version
         run: |
           echo Run id: ${{ github.run_id }}
           echo Version: ${{ env.VERSION }}
 
-      - name: Auto PR update NCS reference
+      - name: Create update PR
         if: ${{ inputs.nrfsdk_sha_update }}
-        working-directory: asset-tracker-template
+        uses: peter-evans/create-pull-request@v7
+        id: pr
+        with:
+          path: asset-tracker-template
+          add-paths: west.yml
+          commit-message: "manifest: auto: Update nrf-sdk SHA"
+          branch: nrf-manifest-auto-branch
+          base: main
+          title: "manifest: auto: Update nrf-sdk SHA"
+
+      - name: Check outputs
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add west.yml
-          git commit -m "manifest: auto: Update nrf-sdk SHA"
-          git push origin HEAD:nrf-manifest-auto-branch --force
-          gh pr create --title "manifest: auto: Update nrf-sdk SHA" \
-            --body "Created by GitHub Action" \
-            --base main \
-            --head nrf-manifest-auto-branch || true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          echo PR created: ${{ steps.pr.outputs.pull-request-number }}

@@ -23,7 +23,13 @@ logger = get_logger()
 
 UART_TIMEOUT = 60 * 30
 POWER_TIMEOUT = 60 * 5
+
 MAX_CURRENT_PSM_UA = 10
+GREEN_THRESOLD_CURRENT_UA = MAX_CURRENT_PSM_UA  # ≤ 10μA (good PSM current)
+YELLOW_THRESOLD_CURRENT_UA = 100  # ≤ 100μA (concerning but possible)
+RED_THRESOLD_CURRENT_UA = 1000  # ≤ 1000μA (bad but still plausible)
+# Readings above 1000uA are probably due to PPK crapping out, test is skipped in that case
+
 SAMPLING_INTERVAL = 0.01
 CSV_FILE = "power_measurements.csv"
 HMTL_PLOT_FILE = "power_measurements_plot.html"
@@ -33,14 +39,17 @@ SEGGER = os.getenv('SEGGER')
 def save_badge_data(average):
     badge_filename = "power_badge.json"
     logger.info(f"Minimum average current measured: {average}uA")
+    color = "green"
     if average < 0:
-        pytest.skip(f"current cant be negative, current average: {average}")
-    elif average <= 10:
+        pytest.fail(f"Current can't be negative, current average: {average}")
+    elif average <= GREEN_THRESOLD_CURRENT_UA:
         color = "green"
-    elif average <= 50:
+    elif average <= YELLOW_THRESOLD_CURRENT_UA:
         color = "yellow"
-    else:
+    elif average <= RED_THRESOLD_CURRENT_UA:
         color = "red"
+    else:
+        pytest.fail(f"Test failed due to unreliable PPK reading: {average} uA")
 
     badge_data = {
         "label": "🔗 PSM current uA",
@@ -85,7 +94,7 @@ def generate_time_series_html(csv_file, date_column, value_column, output_file="
     - str: The path to the generated HTML file.
     """
     # Load the CSV file
-    df = pd.read_csv(csv_file, parse_dates=[date_column])
+    df = pd.read_csv(csv_file)
 
     title = "Asset Tracket Template Current Consumption Plot\n\n"
     note_text = "Note: Measures are taken with PPK2"
@@ -100,11 +109,23 @@ def generate_time_series_html(csv_file, date_column, value_column, output_file="
     logger.info(f"HTML file generated: {output_file}")
     return output_file
 
-
-@pytest.fixture(scope="module")
-def thingy91x_ppk2():
+def check_ppk_serial_operational(s):
     '''
-    This fixture sets up ppk measurement tool.
+    Check if the PPK serial is operational by writing "device" and waiting for "devices"
+    '''
+    for _ in range(5):
+        try:
+            s.write("device\r\n")
+            s.wait_for_str("devices", timeout=2)
+            break
+        except Exception:
+            continue
+    else:
+        pytest.fail("PPK device is not responding")
+
+def get_ppk2_serials():
+    '''
+    Get the serial ports of the PPK2 devices
     '''
     ppk2s_connected = PPK2_API.list_devices()
     ppk2s_connected.sort()
@@ -112,10 +133,39 @@ def thingy91x_ppk2():
         ppk2_port = ppk2s_connected[0]
         ppk2_serial = ppk2s_connected[1]
         logger.info(f"Found PPK2 at port: {ppk2_port}, serial: {ppk2_serial}")
+        return ppk2_port, ppk2_serial
     elif len(ppk2s_connected) == 0:
-        pytest.skip("No ppk found")
+        pytest.fail("No ppk found")
     else:
-        pytest.skip(f"PPK should list 2 ports, but found {ppk2s_connected}")
+        pytest.fail(f"PPK should list 2 ports, but found {ppk2s_connected}")
+
+@pytest.fixture(scope="module")
+
+def thingy91x_ppk2():
+    ppk2_port, ppk2_serial = get_ppk2_serials()
+    shell = Uart(ppk2_serial)
+    try:
+        check_ppk_serial_operational(shell)
+        try:
+            shell.write("kernel reboot cold\r\n")
+            time.sleep(1)
+            shell.stop()
+        except Exception:
+            pass
+        time.sleep(1)
+        ppk2_port, ppk2_serial = get_ppk2_serials()
+        shell = Uart(ppk2_serial)
+        check_ppk_serial_operational(shell)
+        time.sleep(1)
+        shell.write("kernel uptime\r\n")
+        uptime = shell.wait_for_str_re("Uptime: (.*) ms", timeout=2)
+        device_uptime_ms = int(uptime[0])
+        if device_uptime_ms > 20000:
+            pytest.fail("PPK device was not rebooted")
+    except Exception as e:
+        logger.error(f"Exception when rebooting PPK device: {e}")
+    finally:
+        shell.stop()
 
     ppk2_dev = PPK2_API(ppk2_port, timeout=1, write_timeout=1, exclusive=True)
 
@@ -128,7 +178,7 @@ def thingy91x_ppk2():
             logger.error(f"Failed to get modifiers: {e}")
             time.sleep(5)
     else:
-        pytest.skip("Failed to get ppk modifiers after 10 attempts")
+        pytest.fail("Failed to get ppk modifiers after 15 attempts")
 
     ppk2_dev.use_ampere_meter()  # set ampere meter mode
     ppk2_dev.set_source_voltage(3300)
@@ -153,7 +203,7 @@ def thingy91x_ppk2():
             time.sleep(5)
             continue
     else:
-        pytest.skip("NO uart after 10 attempts")
+        pytest.fail("NO uart after 10 attempts")
 
     t91x_uart = Uart(log_uart_string, timeout=UART_TIMEOUT)
 
@@ -176,7 +226,7 @@ def test_power(thingy91x_ppk2, hex_file):
     try:
         thingy91x_ppk2.t91x_uart.wait_for_str("Connected to Cloud", timeout=120)
     except AssertionError:
-        pytest.skip("Device unable to connect to cloud, skip ppk test")
+        pytest.fail("Device unable to connect to cloud")
 
     # Disable UART on the device
     thingy91x_ppk2.t91x_uart.write("pm suspend uart@9000\r\n")
@@ -224,7 +274,7 @@ def test_power(thingy91x_ppk2, hex_file):
 
         except Exception as e:
             logger.error(f"Catching exception: {e}")
-            pytest.skip("Something went wrong, unable to perform power measurements")
+            pytest.fail("Something went wrong, unable to perform power measurements")
 
         time.sleep(SAMPLING_INTERVAL)  # lower time between sampling -> less samples read in one sampling period
 
@@ -234,9 +284,15 @@ def test_power(thingy91x_ppk2, hex_file):
     generate_time_series_html(CSV_FILE, 'Time (s)', 'Current (uA)', HMTL_PLOT_FILE)
 
     # Determine test result based on whether PSM was reached
-    if not psm_reached:
+    if psm_reached:
+        pass  # Test passes if PSM was reached
+    elif min_rolling_average > RED_THRESOLD_CURRENT_UA:
+        # Fail test if reading is absurdly high (likely PPK error)
+        # Note: save_badge_data won't create file in this case
+        pytest.fail(f"Test failed due to unreliable PPK reading: {min_rolling_average} uA")
+    elif min_rolling_average > YELLOW_THRESOLD_CURRENT_UA:
+        # Fail if current is in red zone (but still plausible)
+        pytest.fail(f"PSM target not reached after {POWER_TIMEOUT / 60} minutes, current too high: {min_rolling_average} uA")
+    else:
+        # Current is between 0 and YELLOW_THRESHOLD but PSM wasn't reached
         pytest.fail(f"PSM target not reached after {POWER_TIMEOUT / 60} minutes, only reached {min_rolling_average} uA")
-
-def test_dummy_placeholder():
-    ''' Placeholder to suppress exit code 5, see https://github.com/pytest-dev/pytest/issues/2393 '''
-    pass

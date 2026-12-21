@@ -2,9 +2,6 @@ name: Compliance
 
 on:
   pull_request:
-    paths:
-      - "**/*.c"
-      - "**/*.h"
 
 jobs:
   compliance_job:
@@ -18,7 +15,7 @@ jobs:
     steps:
       - name: Installation
         run: |
-          apt-get update && apt-get install --no-install-recommends -y libmagic1 git
+          apt-get update && apt-get install --no-install-recommends -y libmagic1 git gcc build-essential
           pip install west gitlint
 
       - name: Checkout the code
@@ -41,6 +38,9 @@ jobs:
       - name: Install zephyr requirements
         run: |
           pip install -r zephyr/scripts/requirements-compliance.txt
+          pip install -r zephyr/scripts/requirements-actions.txt
+          # Junitparser v3 and 4 don't work with check_compliance.py
+          pip install --upgrade junitparser==2.8.0
 
       - name: Run Compliance Tests
         id: compliance
