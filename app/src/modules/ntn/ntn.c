@@ -223,6 +223,8 @@ struct ntn_state_object {
 	int64_t  modem_connectivity_time;
 	int64_t  pdn_resumed_time;
 	bool rrc_is_connected;
+	bool pdn_mtu_logged;
+	uint8_t pdn_mtu_tries;
 	/* The NTN pass ends in the TN state; TN then runs GNSS and SGP4, so the
 	 * NTN exit does not arm its own SGP4 timer.
 	 */
@@ -1769,6 +1771,57 @@ static void udp_rx_window(struct ntn_state_object *state, const char *access, in
 	}
 }
 
+/* The NTN PDN context, as set with AT+CGDCONT in the NTN setup. */
+#define NTN_PDN_CID 10
+
+/* Read the IPv4 MTU the modem uses for the NTN PDN (CID 10). The field is the 12th of
+ * +CGCONTRDP: <cid>,<bearer>,<apn>,<addr>,<gw>,<dns1>,<dns2>,<pcscf1>,<pcscf2>,
+ * <im_cn>,<lipa>,<ipv4_mtu>. Informational only: a failure never affects the send.
+ * Returns true when the MTU was logged.
+ */
+static bool ntn_pdn_mtu_log(void)
+{
+	char resp[256];
+	const char *field;
+	int err;
+
+	err = nrf_modem_at_cmd(resp, sizeof(resp), "AT+CGCONTRDP=%d", NTN_PDN_CID);
+	if (err) {
+		LOG_WRN("NTN PDN (CID %d) MTU: AT+CGCONTRDP failed, error: %d", NTN_PDN_CID, err);
+		return false;
+	}
+
+	field = strstr(resp, "+CGCONTRDP:");
+	for (int i = 0; field != NULL && i < 11; i++) {
+		field = strchr(field, ',');
+		if (field != NULL) {
+			field++;
+		}
+	}
+
+	if (field == NULL || *field == '\0' || *field == ',' || *field == '\r' || *field == '\n') {
+		LOG_WRN("NTN PDN (CID %d) MTU not reported, response: %s", NTN_PDN_CID, resp);
+		return false;
+	}
+
+	LOG_INF("NTN PDN (CID %d) IPv4 MTU: %d", NTN_PDN_CID, atoi(field));
+
+	return true;
+}
+
+/* Once per pass, right before the first report (so before any burst, and never inside
+ * the send loop). The PDN may not be active on the first try, so retry up to 3 times.
+ */
+static void ntn_pdn_mtu_log_once(struct ntn_state_object *state)
+{
+	if (state->pdn_mtu_logged || state->pdn_mtu_tries >= 3) {
+		return;
+	}
+
+	state->pdn_mtu_tries++;
+	state->pdn_mtu_logged = ntn_pdn_mtu_log();
+}
+
 static int sock_open_and_connect(struct ntn_state_object *state, const char *access)
 {
 	int err;
@@ -2060,6 +2113,8 @@ static void try_send_gnss_data(struct ntn_state_object *state)
 		ntn_msg_publish(NTN_SEND_FAILED);
 		return;
 	}
+
+	ntn_pdn_mtu_log_once(state);
 
 	err = sock_send_gnss_data(state, "NTN", true);
 	if (err) {
@@ -3031,6 +3086,8 @@ static void state_ntn_entry(void *obj)
 	LOG_DBG("%s", __func__);
 
 	state->pdn_resumed_time = 0;
+	state->pdn_mtu_logged = false;
+	state->pdn_mtu_tries = 0;
 	state->modem_cell_found_time = 0;
 	state->modem_connectivity_time = 0;
 	state->is_registered = false;
